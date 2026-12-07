@@ -9,6 +9,7 @@ features = [
   "ax-driver/rockchip-sdhci",
   "ax-driver/rockchip-dwmmc",
   "rknpu",
+  "rk3576-test",
 ]
 log = "Info"
 max_cpu_num = 1

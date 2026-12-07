@@ -1,0 +1,547 @@
+/*
+ * Rock 4D first vertical-slice self test.
+ *
+ * Cases:
+ *   device        /dev/ttyS2 exists and /dev/ttyS0 is still present
+ *   bridge        read-only debugfs bridge answers the documented commands
+ *   clk           UART2 baud clock is readable and matches the expected rate
+ *   uart_loopback ASCII TX/RX short on the 40-pin header returns the sent bytes
+ *   loopback_binary  32-byte 0x00..0x1F pattern
+ *   loopback_extreme 64-byte 0x00/0xFF/0x55/0xAA pattern
+ *   loopback_repeat  8 rounds of 16 bytes, flushing between rounds
+ *   loopback_baud    9600/115200, plus 1500000 when termios supports it
+ *   termios_readback CS8, no parity, 1 stop bit, speed readback
+ *
+ * Markers:
+ *   RK4D_SLICE_OK
+ *   RK4D_SLICE_FAIL <case> <detail>
+ */
+
+#define _GNU_SOURCE
+
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <termios.h>
+#include <unistd.h>
+
+#define BRIDGE_PATH "/sys/kernel/debug/rockchip_test"
+#define UART2_PATH "/dev/ttyS2"
+#define UART0_PATH "/dev/ttyS0"
+#define LOOPBACK_TEXT "RK4D-LOOP"
+#define LOOPBACK_LEN (sizeof(LOOPBACK_TEXT) - 1)
+#define LOOPBACK_TIMEOUT_MS 1000
+#define LOOPBACK_EXTRA_GUARD_MS 20
+#define LOOPBACK_REPEAT_ROUNDS 8
+#define DEFAULT_EXPECT_HZ 24000000ULL
+#define BRIDGE_BUFFER 256
+
+static int failures;
+
+static void fail(const char *case_name, const char *format, ...)
+{
+    va_list args;
+
+    failures++;
+    printf("RK4D_SLICE_FAIL %s ", case_name);
+    va_start(args, format);
+    vprintf(format, args);
+    va_end(args);
+    putchar('\n');
+}
+
+static int bridge_write(const char *command)
+{
+    int fd;
+    size_t len = strlen(command);
+    ssize_t written;
+
+    fd = open(BRIDGE_PATH, O_WRONLY | O_TRUNC);
+    if (fd < 0) {
+        return -1;
+    }
+    written = write(fd, command, len);
+    close(fd);
+    return written == (ssize_t)len ? 0 : -1;
+}
+
+static int bridge_read(char *buffer, size_t capacity)
+{
+    int fd;
+    ssize_t got;
+
+    if (capacity == 0) {
+        return -1;
+    }
+    fd = open(BRIDGE_PATH, O_RDONLY);
+    if (fd < 0) {
+        return -1;
+    }
+    got = read(fd, buffer, capacity - 1);
+    close(fd);
+    if (got < 0) {
+        return -1;
+    }
+    buffer[got] = '\0';
+    while (got > 0 && (buffer[got - 1] == '\n' || buffer[got - 1] == '\r')) {
+        buffer[--got] = '\0';
+    }
+    return (int)got;
+}
+
+static int bridge_command(const char *command, char *buffer, size_t capacity)
+{
+    if (bridge_write(command) != 0) {
+        return -1;
+    }
+    return bridge_read(buffer, capacity);
+}
+
+static void check_device(void)
+{
+    struct stat status;
+
+    if (stat(UART2_PATH, &status) != 0 || !S_ISCHR(status.st_mode)) {
+        fail("device", "%s missing: %s", UART2_PATH, strerror(errno));
+        return;
+    }
+    if (stat(UART0_PATH, &status) != 0 || !S_ISCHR(status.st_mode)) {
+        fail("device", "%s missing: console regression", UART0_PATH);
+        return;
+    }
+    printf("RK4D_DEVICE %s %s ok\n", UART2_PATH, UART0_PATH);
+}
+
+static void check_bridge(void)
+{
+    char buffer[BRIDGE_BUFFER];
+
+    if (bridge_command("version", buffer, sizeof(buffer)) < 0) {
+        fail("bridge", "cannot access %s: %s", BRIDGE_PATH, strerror(errno));
+        return;
+    }
+    if (strcmp(buffer, "OK version api=1 soc=rk3576") != 0) {
+        fail("bridge", "unexpected version response: %s", buffer);
+        return;
+    }
+
+    if (bridge_command("clk list", buffer, sizeof(buffer)) < 0) {
+        fail("bridge", "clk list read failed");
+        return;
+    }
+    if (strcmp(buffer, "names=uart2") != 0) {
+        fail("bridge", "unexpected clk list response: %s", buffer);
+        return;
+    }
+
+    if (bridge_command("not-a-command", buffer, sizeof(buffer)) < 0) {
+        fail("bridge", "unknown command response missing");
+        return;
+    }
+    if (strcmp(buffer, "ERR EINVAL unknown command") != 0) {
+        fail("bridge", "unexpected unknown command response: %s", buffer);
+        return;
+    }
+
+    printf("RK4D_BRIDGE version=1 soc=rk3576 names=uart2 ok\n");
+}
+
+static void check_clk(unsigned long long expect_hz)
+{
+    char buffer[BRIDGE_BUFFER];
+    const char *prefix = "OK clk_get name=uart2 hz=";
+    unsigned long long actual_hz;
+    char *end = NULL;
+
+    if (bridge_command("clk get uart2", buffer, sizeof(buffer)) < 0) {
+        fail("clk", "clk get uart2 failed");
+        return;
+    }
+    if (strncmp(buffer, prefix, strlen(prefix)) != 0) {
+        fail("clk", "unexpected clk response: %s", buffer);
+        return;
+    }
+    errno = 0;
+    actual_hz = strtoull(buffer + strlen(prefix), &end, 10);
+    if (errno != 0 || end == buffer + strlen(prefix) || *end != '\0') {
+        fail("clk", "cannot parse clock rate: %s", buffer);
+        return;
+    }
+    if (actual_hz != expect_hz) {
+        fail("clk", "uart2=%llu expected=%llu", actual_hz, expect_hz);
+        return;
+    }
+    printf("RK4D_CLK name=uart2 hz=%llu ok\n", actual_hz);
+}
+
+static int write_all(int fd, const unsigned char *buffer, size_t length)
+{
+    size_t written = 0;
+
+    while (written < length) {
+        ssize_t count = write(fd, buffer + written, length - written);
+        if (count < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -1;
+        }
+        if (count == 0) {
+            return -1;
+        }
+        written += (size_t)count;
+    }
+    return 0;
+}
+
+static int read_exact(int fd, unsigned char *buffer, size_t length, int timeout_ms)
+{
+    size_t got = 0;
+    struct pollfd poll_fd;
+
+    poll_fd.fd = fd;
+    poll_fd.events = POLLIN;
+    poll_fd.revents = 0;
+
+    while (got < length) {
+        int ready = poll(&poll_fd, 1, timeout_ms);
+
+        if (ready < 0 && errno == EINTR) {
+            continue;
+        }
+        if (ready <= 0) {
+            return -1;
+        }
+        ssize_t count = read(fd, buffer + got, length - got);
+        if (count < 0 && (errno == EINTR || errno == EAGAIN)) {
+            continue;
+        }
+        if (count <= 0) {
+            return -1;
+        }
+        got += (size_t)count;
+    }
+    return 0;
+}
+
+static int has_extra_bytes(int fd)
+{
+    struct pollfd poll_fd;
+    unsigned char byte;
+
+    poll_fd.fd = fd;
+    poll_fd.events = POLLIN;
+    poll_fd.revents = 0;
+    if (poll(&poll_fd, 1, LOOPBACK_EXTRA_GUARD_MS) <= 0) {
+        return 0;
+    }
+    return read(fd, &byte, 1) > 0 ? 1 : 0;
+}
+
+static int apply_raw_speed(int fd, speed_t speed)
+{
+    struct termios raw;
+
+    if (tcgetattr(fd, &raw) != 0) {
+        return -1;
+    }
+    cfmakeraw(&raw);
+    raw.c_cflag &= ~(CSIZE | PARENB | CSTOPB);
+    raw.c_cflag |= CS8 | CLOCAL | CREAD;
+    if (cfsetispeed(&raw, speed) != 0 || cfsetospeed(&raw, speed) != 0) {
+        return -1;
+    }
+    return tcsetattr(fd, TCSANOW, &raw);
+}
+
+static unsigned long baud_number(speed_t speed)
+{
+    switch (speed) {
+    case B9600:
+        return 9600;
+    case B115200:
+        return 115200;
+#ifdef B1500000
+    case B1500000:
+        return 1500000;
+#endif
+    default:
+        return 0;
+    }
+}
+
+static int run_loopback(int fd, const char *upper_name, const char *fail_name,
+                        speed_t speed, const unsigned char *pattern, size_t length)
+{
+    unsigned char received[128];
+
+    if (length > sizeof(received)) {
+        fail(fail_name, "internal pattern too large");
+        return -1;
+    }
+    if (apply_raw_speed(fd, speed) != 0) {
+        fail(fail_name, "tcsetattr %lu: %s", baud_number(speed), strerror(errno));
+        return -1;
+    }
+
+    tcflush(fd, TCIOFLUSH);
+    if (write_all(fd, pattern, length) != 0) {
+        fail(fail_name, "write: %s", strerror(errno));
+        return -1;
+    }
+    if (read_exact(fd, received, length, LOOPBACK_TIMEOUT_MS) != 0) {
+        fail(fail_name, "no complete %zu-byte loopback within %d ms",
+             length, LOOPBACK_TIMEOUT_MS);
+        return -1;
+    }
+    if (memcmp(received, pattern, length) != 0) {
+        fail(fail_name, "payload mismatch");
+        return -1;
+    }
+    if (has_extra_bytes(fd)) {
+        fail(fail_name, "unexpected extra bytes after %zu-byte payload", length);
+        return -1;
+    }
+
+    printf("RK4D_UART_%s bytes=%zu baud=%lu ok\n",
+           upper_name, length, baud_number(speed));
+    return 0;
+}
+
+static void run_loopback_repeat(int fd)
+{
+    unsigned char pattern[16];
+    unsigned char received[sizeof(pattern)];
+    int round;
+
+    if (apply_raw_speed(fd, B115200) != 0) {
+        fail("loopback_repeat", "tcsetattr 115200: %s", strerror(errno));
+        return;
+    }
+
+    for (round = 0; round < LOOPBACK_REPEAT_ROUNDS; round++) {
+        size_t i;
+
+        for (i = 0; i < sizeof(pattern); i++) {
+            pattern[i] = (unsigned char)(round * (int)sizeof(pattern) + (int)i);
+        }
+        tcflush(fd, TCIOFLUSH);
+        if (write_all(fd, pattern, sizeof(pattern)) != 0) {
+            fail("loopback_repeat", "round %d write: %s", round, strerror(errno));
+            return;
+        }
+        if (read_exact(fd, received, sizeof(received), LOOPBACK_TIMEOUT_MS) != 0) {
+            fail("loopback_repeat", "round %d: no complete loopback within %d ms",
+                 round, LOOPBACK_TIMEOUT_MS);
+            return;
+        }
+        if (memcmp(received, pattern, sizeof(pattern)) != 0) {
+            fail("loopback_repeat", "round %d: payload mismatch", round);
+            return;
+        }
+        if (has_extra_bytes(fd)) {
+            fail("loopback_repeat", "round %d: unexpected extra bytes", round);
+            return;
+        }
+    }
+
+    printf("RK4D_UART_LOOPBACK_REPEAT rounds=%d bytes=%zu baud=115200 ok\n",
+           LOOPBACK_REPEAT_ROUNDS, sizeof(pattern));
+}
+
+static void run_loopback_bauds(int fd)
+{
+    static const speed_t rates[] = {
+        B9600,
+        B115200,
+#ifdef B1500000
+        B1500000,
+#endif
+    };
+    static const char *const fail_names[] = {
+        "loopback_baud_9600",
+        "loopback_baud_115200",
+#ifdef B1500000
+        "loopback_baud_1500000",
+#endif
+    };
+    unsigned char pattern[16];
+    unsigned char received[sizeof(pattern)];
+    size_t i;
+    size_t rate;
+
+    for (i = 0; i < sizeof(pattern); i++) {
+        pattern[i] = (unsigned char)i;
+    }
+
+    for (rate = 0; rate < sizeof(rates) / sizeof(rates[0]); rate++) {
+        if (apply_raw_speed(fd, rates[rate]) != 0) {
+#ifdef B1500000
+            if (rates[rate] == B1500000) {
+                printf("RK4D_UART_LOOPBACK_BAUD baud=1500000 skipped: %s\n",
+                       strerror(errno));
+                continue;
+            }
+#endif
+            fail(fail_names[rate], "tcsetattr %lu: %s",
+                 baud_number(rates[rate]), strerror(errno));
+            continue;
+        }
+
+        tcflush(fd, TCIOFLUSH);
+        if (write_all(fd, pattern, sizeof(pattern)) != 0) {
+            fail(fail_names[rate], "write: %s", strerror(errno));
+            continue;
+        }
+        if (read_exact(fd, received, sizeof(received), LOOPBACK_TIMEOUT_MS) != 0) {
+            fail(fail_names[rate], "no complete loopback within %d ms",
+                 LOOPBACK_TIMEOUT_MS);
+            continue;
+        }
+        if (memcmp(received, pattern, sizeof(pattern)) != 0) {
+            fail(fail_names[rate], "payload mismatch");
+            continue;
+        }
+        if (has_extra_bytes(fd)) {
+            fail(fail_names[rate], "unexpected extra bytes");
+            continue;
+        }
+
+        printf("RK4D_UART_LOOPBACK_BAUD bytes=%zu baud=%lu ok\n",
+               sizeof(pattern), baud_number(rates[rate]));
+    }
+}
+
+static void run_termios_readback(int fd)
+{
+    struct termios current;
+    speed_t speed = B115200;
+
+    if (apply_raw_speed(fd, speed) != 0) {
+        fail("termios_readback", "tcsetattr 115200: %s", strerror(errno));
+        return;
+    }
+    if (tcgetattr(fd, &current) != 0) {
+        fail("termios_readback", "tcgetattr: %s", strerror(errno));
+        return;
+    }
+    if ((current.c_cflag & CSIZE) != CS8) {
+        fail("termios_readback", "CSIZE is not CS8");
+        return;
+    }
+    if (current.c_cflag & PARENB) {
+        fail("termios_readback", "PARENB is set");
+        return;
+    }
+    if (current.c_cflag & CSTOPB) {
+        fail("termios_readback", "CSTOPB is set");
+        return;
+    }
+    if (cfgetispeed(&current) != speed || cfgetospeed(&current) != speed) {
+        fail("termios_readback", "speed readback is not 115200");
+        return;
+    }
+
+    printf("RK4D_UART_TERMIOS cs8=1 parity=0 stop=1 speed=115200 ok\n");
+}
+
+static void check_uart_loopback(void)
+{
+    struct termios saved;
+    unsigned char binary[32];
+    unsigned char extreme[64];
+    size_t i;
+    int fd;
+
+    for (i = 0; i < sizeof(binary); i++) {
+        binary[i] = (unsigned char)i;
+    }
+    for (i = 0; i < sizeof(extreme); i++) {
+        switch (i % 4) {
+        case 0:
+            extreme[i] = 0x00;
+            break;
+        case 1:
+            extreme[i] = 0xFF;
+            break;
+        case 2:
+            extreme[i] = 0x55;
+            break;
+        default:
+            extreme[i] = 0xAA;
+            break;
+        }
+    }
+
+    fd = open(UART2_PATH, O_RDWR | O_NOCTTY | O_NONBLOCK);
+    if (fd < 0) {
+        fail("uart_loopback", "open %s: %s", UART2_PATH, strerror(errno));
+        return;
+    }
+    if (tcgetattr(fd, &saved) != 0) {
+        fail("uart_loopback", "tcgetattr: %s", strerror(errno));
+        close(fd);
+        return;
+    }
+
+    run_loopback(fd, "LOOPBACK", "uart_loopback", B115200,
+                 (const unsigned char *)LOOPBACK_TEXT, LOOPBACK_LEN);
+    run_loopback(fd, "LOOPBACK_BINARY", "loopback_binary", B115200,
+                 binary, sizeof(binary));
+    run_loopback(fd, "LOOPBACK_EXTREME", "loopback_extreme", B115200,
+                 extreme, sizeof(extreme));
+    run_loopback_repeat(fd);
+    run_loopback_bauds(fd);
+    run_termios_readback(fd);
+
+    tcsetattr(fd, TCSANOW, &saved);
+    close(fd);
+}
+
+static void usage(const char *program)
+{
+    fprintf(stderr,
+            "usage: %s --all [--expect-hz <rate>]\n"
+            "  --all        run every vertical-slice case\n"
+            "  --expect-hz  expected uart2 baud clock (default %llu)\n",
+            program, DEFAULT_EXPECT_HZ);
+}
+
+int main(int argc, char **argv)
+{
+    unsigned long long expect_hz = DEFAULT_EXPECT_HZ;
+    int run_all = 0;
+    int i;
+
+    for (i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--all") == 0) {
+            run_all = 1;
+        } else if (strcmp(argv[i], "--expect-hz") == 0 && i + 1 < argc) {
+            expect_hz = strtoull(argv[++i], NULL, 10);
+        } else {
+            usage(argv[0]);
+            return 2;
+        }
+    }
+    if (!run_all) {
+        usage(argv[0]);
+        return 2;
+    }
+
+    check_device();
+    check_bridge();
+    check_clk(expect_hz);
+    check_uart_loopback();
+
+    if (failures != 0) {
+        printf("RK4D_SLICE_FAILURES %d\n", failures);
+        return 1;
+    }
+    printf("RK4D_SLICE_OK\n");
+    return 0;
+}
