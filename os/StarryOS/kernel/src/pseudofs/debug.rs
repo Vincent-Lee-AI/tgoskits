@@ -45,6 +45,15 @@ fn debugfs_builder(fs: Arc<SimpleFs>) -> DirMaker {
             ),
         ),
     );
+    #[cfg(feature = "rk3576-test")]
+    root.add(
+        "rockchip_test",
+        super::SpecialFsFile::new_regular_with_perm(
+            fs.clone(),
+            RockchipTestFile,
+            axfs_ng_vfs::NodePermission::default(),
+        ),
+    );
     #[cfg(feature = "qperf-metrics")]
     root.add(
         "scheduler_metrics",
@@ -56,6 +65,64 @@ fn debugfs_builder(fs: Arc<SimpleFs>) -> DirMaker {
         SimpleFile::new_regular(fs.clone(), || Ok(crate::syscall::render_file_lock_metrics())),
     );
     SimpleDir::new_maker(fs, Arc::new(root))
+}
+
+/// Last response of the read-only RK3576 vertical-slice bridge.
+///
+/// The bridge follows the debugfs command/write-then-read convention: writing a
+/// command stores its result, and reading the same file returns that result.
+#[cfg(feature = "rk3576-test")]
+static ROCKCHIP_TEST_RESULT: crate::sync::Mutex<alloc::string::String> =
+    crate::sync::Mutex::new(alloc::string::String::new());
+
+/// The bridge treats every write as one complete command, so shell redirection
+/// (`echo cmd > file`, which truncates first) and single-write clients both
+/// work. `SimpleFile` cannot be used here: it merges short writes at offset 0
+/// with the previous response and would corrupt the command.
+#[cfg(feature = "rk3576-test")]
+struct RockchipTestFile;
+
+#[cfg(feature = "rk3576-test")]
+impl super::DirectRwFsFileOps for RockchipTestFile {
+    fn read_at(
+        &self,
+        buf: &mut [u8],
+        offset: u64,
+    ) -> axfs_ng_vfs::VfsResult<usize> {
+        let content = ROCKCHIP_TEST_RESULT.lock();
+        let data = content.as_bytes();
+        if offset >= data.len() as u64 {
+            return Ok(0);
+        }
+        let data = &data[offset as usize..];
+        let read = data.len().min(buf.len());
+        buf[..read].copy_from_slice(&data[..read]);
+        Ok(read)
+    }
+
+    fn write_at(&self, buf: &[u8], _offset: u64) -> axfs_ng_vfs::VfsResult<usize> {
+        if !buf.is_empty() {
+            run_rockchip_test_command(buf);
+        }
+        Ok(buf.len())
+    }
+}
+
+#[cfg(feature = "rk3576-test")]
+fn run_rockchip_test_command(data: &[u8]) {
+    use alloc::string::String;
+
+    let command = core::str::from_utf8(data).unwrap_or("").trim();
+    let response = match command {
+        "version" => String::from("OK version api=1 soc=rk3576\n"),
+        "clk list" => String::from("names=uart2\n"),
+        "clk get uart2" => match ax_driver::soc::rk3576_uart2_clock_hz() {
+            Some(hz) => alloc::format!("OK clk_get name=uart2 hz={hz}\n"),
+            None => String::from("ERR EIO clk_get uart2\n"),
+        },
+        _ => String::from("ERR EINVAL unknown command\n"),
+    };
+    *ROCKCHIP_TEST_RESULT.lock() = response;
 }
 
 /// Column order shared by the `net_queue` header and every record.

@@ -33,6 +33,8 @@ rknpu = ["ax-driver/rknpu", "starry-kernel/rknpu"]
 uvc = ["starry-kernel/uvc"]
 jpeg = ["ax-driver/jpeg", "starry-kernel/jpeg"]
 rga = ["ax-driver/rga", "starry-kernel/rga"]
+# Read-only RK3576 UART2 vertical-slice bridge; test builds only.
+rk3576-test = ["starry-kernel/rk3576-test"]
 
 [[bin]]
 name = "starryos"

@@ -131,3 +131,27 @@ fn clock_mmio_write_protection(
 fn reset_id(id: rdif_reset::ResetId) -> RstId {
     RstId::from(id.raw())
 }
+
+/// Reads the RK3576 UART2 baud clock through the production
+/// `rdrive -> ClkDrv -> Cru` path.
+///
+/// This is used by the feature-gated read-only debugfs bridge so the test
+/// observes exactly the clock the UART driver consumes.
+#[cfg(feature = "rk3576-test")]
+pub fn rk3576_uart2_clock_hz() -> Option<u64> {
+    const SCLK_UART2: usize = 147;
+    const CRU_CLOCK_NAME: &str = "rk3576-cru-clock";
+
+    // `get_one` may return any clock provider (e.g. the SCMI provider), so
+    // select the Rockchip CRU by its registered driver name.
+    for clock in rdrive::get_list::<rdif_clk::Clk>() {
+        let Ok(clock) = clock.lock() else {
+            continue;
+        };
+        if clock.name() != CRU_CLOCK_NAME {
+            continue;
+        }
+        return clock.get_rate(rdif_clk::ClockId::from(SCLK_UART2)).ok();
+    }
+    None
+}
