@@ -8,6 +8,7 @@ mod assignment;
 const OSC_HZ: u64 = 24_000_000;
 const CPLL_HZ: u64 = 1_000_000_000;
 const GPLL_HZ: u64 = 1_188_000_000;
+const AUPLL_HZ: u64 = 786_432_000;
 
 const CLKSEL_CON_OFFSET: u32 = 0x0300;
 const CLKGATE_CON_OFFSET: u32 = 0x0800;
@@ -24,6 +25,20 @@ const SDMMC_DIV_MASK: u32 = 0x3f << SDMMC_DIV_SHIFT;
 const SDMMC_GATE_INDEX: u32 = 43;
 const CCLK_SDMMC_GATE: u32 = 1 << 1;
 const HCLK_SDMMC_GATE: u32 = 1 << 2;
+
+const PCLK_UART2: ClkId = ClkId::new(136);
+const SCLK_UART2: ClkId = ClkId::new(147);
+
+const UART2_CLKSEL_INDEX: u32 = 61;
+const UART2_MUX_SHIFT: u32 = 8;
+const UART2_MUX_MASK: u32 = 0x7 << UART2_MUX_SHIFT;
+const UART2_DIV_MASK: u32 = 0xff;
+const UART2_XIN24M_SELECTOR: u32 = 3;
+const UART2_DIV_1: u32 = 1;
+const UART2_PCLK_GATE_INDEX: u32 = 13;
+const UART2_PCLK_GATE: u32 = 1 << 11;
+const UART2_SCLK_GATE_INDEX: u32 = 14;
+const UART2_SCLK_GATE: u32 = 1 << 6;
 
 #[derive(Clone, Copy)]
 struct ClockParent {
@@ -68,58 +83,99 @@ impl Cru {
         }
     }
 
-    fn gate_mask(id: ClkId) -> Option<u32> {
+    fn gate(id: ClkId) -> Option<(u32, u32)> {
         match id {
-            CCLK_SRC_SDMMC0 => Some(CCLK_SDMMC_GATE),
-            HCLK_SDMMC0 => Some(HCLK_SDMMC_GATE),
+            CCLK_SRC_SDMMC0 => Some((SDMMC_GATE_INDEX, CCLK_SDMMC_GATE)),
+            HCLK_SDMMC0 => Some((SDMMC_GATE_INDEX, HCLK_SDMMC_GATE)),
+            PCLK_UART2 => Some((UART2_PCLK_GATE_INDEX, UART2_PCLK_GATE)),
+            SCLK_UART2 => Some((UART2_SCLK_GATE_INDEX, UART2_SCLK_GATE)),
             _ => None,
         }
     }
 
     fn clk_enable(&mut self, id: ClkId) -> ClockResult<()> {
-        let mask = Self::gate_mask(id).ok_or_else(|| ClockError::unsupported(id))?;
-        self.write_mask(clkgate_con(SDMMC_GATE_INDEX), mask, 0);
+        let (index, mask) = Self::gate(id).ok_or_else(|| ClockError::unsupported(id))?;
+        self.write_mask(clkgate_con(index), mask, 0);
         Ok(())
     }
 
     fn clk_disable(&mut self, id: ClkId) -> ClockResult<()> {
-        let mask = Self::gate_mask(id).ok_or_else(|| ClockError::unsupported(id))?;
-        self.write_mask(clkgate_con(SDMMC_GATE_INDEX), mask, mask);
+        let (index, mask) = Self::gate(id).ok_or_else(|| ClockError::unsupported(id))?;
+        self.write_mask(clkgate_con(index), mask, mask);
         Ok(())
     }
 
     fn clk_is_enabled(&self, id: ClkId) -> ClockResult<bool> {
-        let mask = Self::gate_mask(id).ok_or_else(|| ClockError::unsupported(id))?;
-        Ok(self.read(clkgate_con(SDMMC_GATE_INDEX)) & mask == 0)
+        let (index, mask) = Self::gate(id).ok_or_else(|| ClockError::unsupported(id))?;
+        Ok(self.read(clkgate_con(index)) & mask == 0)
     }
 
     fn clk_get_rate(&self, id: ClkId) -> ClockResult<u64> {
-        if id != CCLK_SRC_SDMMC0 {
-            return Err(ClockError::unsupported(id));
+        match id {
+            CCLK_SRC_SDMMC0 => {
+                let value = self.read(clksel_con(SDMMC_CLKSEL_INDEX));
+                let selector = (value & SDMMC_MUX_MASK) >> SDMMC_MUX_SHIFT;
+                let divider = ((value & SDMMC_DIV_MASK) >> SDMMC_DIV_SHIFT) + 1;
+                let parent = CLOCK_PARENTS
+                    .into_iter()
+                    .find(|parent| parent.selector == selector)
+                    .ok_or_else(|| ClockError::invalid_clock_source(id, selector))?;
+                Ok(parent.rate_hz / u64::from(divider))
+            }
+            SCLK_UART2 => {
+                let value = self.read(clksel_con(UART2_CLKSEL_INDEX));
+                let selector = (value & UART2_MUX_MASK) >> UART2_MUX_SHIFT;
+                let divider = (value & UART2_DIV_MASK) + 1;
+                let parent_hz = match selector {
+                    0 => GPLL_HZ,
+                    1 => CPLL_HZ,
+                    2 => AUPLL_HZ,
+                    3 => OSC_HZ,
+                    _ => {
+                        return Err(ClockError::rate_read_failed(
+                            id,
+                            "fractional UART parent is not modeled",
+                        ));
+                    }
+                };
+                Ok(parent_hz / u64::from(divider))
+            }
+            _ => Err(ClockError::unsupported(id)),
         }
-        let value = self.read(clksel_con(SDMMC_CLKSEL_INDEX));
-        let selector = (value & SDMMC_MUX_MASK) >> SDMMC_MUX_SHIFT;
-        let divider = ((value & SDMMC_DIV_MASK) >> SDMMC_DIV_SHIFT) + 1;
-        let parent = CLOCK_PARENTS
-            .into_iter()
-            .find(|parent| parent.selector == selector)
-            .ok_or_else(|| ClockError::invalid_clock_source(id, selector))?;
-        Ok(parent.rate_hz / u64::from(divider))
     }
 
     fn clk_set_rate(&mut self, id: ClkId, rate_hz: u64) -> ClockResult<u64> {
-        if id != CCLK_SRC_SDMMC0 {
-            return Err(ClockError::unsupported(id));
+        match id {
+            CCLK_SRC_SDMMC0 => {
+                let config =
+                    select_rate(rate_hz).ok_or_else(|| ClockError::invalid_rate(id, rate_hz))?;
+                let value = (config.parent.selector << SDMMC_MUX_SHIFT)
+                    | ((config.divider - 1) << SDMMC_DIV_SHIFT);
+                self.write_mask(
+                    clksel_con(SDMMC_CLKSEL_INDEX),
+                    SDMMC_MUX_MASK | SDMMC_DIV_MASK,
+                    value,
+                );
+                Ok(config.rate_hz)
+            }
+            SCLK_UART2 => {
+                if rate_hz != OSC_HZ {
+                    return Err(ClockError::invalid_rate(id, rate_hz));
+                }
+                let value = (UART2_XIN24M_SELECTOR << UART2_MUX_SHIFT) | (UART2_DIV_1 - 1);
+                self.write_mask(
+                    clksel_con(UART2_CLKSEL_INDEX),
+                    UART2_MUX_MASK | UART2_DIV_MASK,
+                    value,
+                );
+                let actual = self.clk_get_rate(id)?;
+                if actual != rate_hz {
+                    return Err(ClockError::invalid_rate(id, rate_hz));
+                }
+                Ok(actual)
+            }
+            _ => Err(ClockError::unsupported(id)),
         }
-        let config = select_rate(rate_hz).ok_or_else(|| ClockError::invalid_rate(id, rate_hz))?;
-        let value =
-            (config.parent.selector << SDMMC_MUX_SHIFT) | ((config.divider - 1) << SDMMC_DIV_SHIFT);
-        self.write_mask(
-            clksel_con(SDMMC_CLKSEL_INDEX),
-            SDMMC_MUX_MASK | SDMMC_DIV_MASK,
-            value,
-        );
-        Ok(config.rate_hz)
     }
 
     fn reg(&self, offset: u32) -> *mut u32 {
@@ -201,4 +257,102 @@ const fn clksel_con(index: u32) -> u32 {
 
 const fn clkgate_con(index: u32) -> u32 {
     CLKGATE_CON_OFFSET + index * 4
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec;
+    use core::ptr::NonNull;
+
+    use super::*;
+
+    const REGISTER_WORDS: usize = 0x5_0000 / 4;
+
+    fn register_offset(offset: u32) -> usize {
+        offset as usize / 4
+    }
+
+    #[test]
+    fn uart2_set_rate_24mhz_programmes_xin24m_div1() {
+        let mut registers = vec![0_u32; REGISTER_WORDS];
+        let base = NonNull::new(registers.as_mut_ptr().cast()).unwrap();
+        let mut cru = Cru::new(base, base);
+
+        assert_eq!(cru.clk_set_rate(SCLK_UART2, OSC_HZ).unwrap(), OSC_HZ);
+        assert_eq!(
+            registers[register_offset(clksel_con(UART2_CLKSEL_INDEX))],
+            (UART2_MUX_MASK | UART2_DIV_MASK) << 16
+                | (UART2_XIN24M_SELECTOR << UART2_MUX_SHIFT)
+                | (UART2_DIV_1 - 1)
+        );
+    }
+
+    #[test]
+    fn uart2_get_rate_decodes_xin24m_divider() {
+        let mut registers = vec![0_u32; REGISTER_WORDS];
+        registers[register_offset(clksel_con(UART2_CLKSEL_INDEX))] =
+            UART2_XIN24M_SELECTOR << UART2_MUX_SHIFT;
+        let base = NonNull::new(registers.as_mut_ptr().cast()).unwrap();
+        let cru = Cru::new(base, base);
+
+        assert_eq!(cru.clk_get_rate(SCLK_UART2).unwrap(), OSC_HZ);
+
+        registers[register_offset(clksel_con(UART2_CLKSEL_INDEX))] =
+            (UART2_XIN24M_SELECTOR << UART2_MUX_SHIFT) | (8 - 1);
+        assert_eq!(cru.clk_get_rate(SCLK_UART2).unwrap(), OSC_HZ / 8);
+    }
+
+    #[test]
+    fn uart2_set_rate_rejects_other_rates_without_touching_registers() {
+        let mut registers = vec![0_u32; REGISTER_WORDS];
+        let base = NonNull::new(registers.as_mut_ptr().cast()).unwrap();
+        let mut cru = Cru::new(base, base);
+
+        assert!(matches!(
+            cru.clk_set_rate(SCLK_UART2, 48_000_000),
+            Err(ClockError::InvalidRate { clk_id, .. }) if clk_id == SCLK_UART2
+        ));
+        assert_eq!(
+            registers[register_offset(clksel_con(UART2_CLKSEL_INDEX))],
+            0
+        );
+    }
+
+    #[test]
+    fn uart2_gates_are_active_low_and_independent() {
+        let mut registers = vec![0_u32; REGISTER_WORDS];
+        registers[register_offset(clkgate_con(UART2_PCLK_GATE_INDEX))] = UART2_PCLK_GATE;
+        registers[register_offset(clkgate_con(UART2_SCLK_GATE_INDEX))] = UART2_SCLK_GATE;
+        let base = NonNull::new(registers.as_mut_ptr().cast()).unwrap();
+        let mut cru = Cru::new(base, base);
+
+        assert!(!cru.clk_is_enabled(PCLK_UART2).unwrap());
+        assert!(!cru.clk_is_enabled(SCLK_UART2).unwrap());
+
+        cru.clk_enable(PCLK_UART2).unwrap();
+        assert!(cru.clk_is_enabled(PCLK_UART2).unwrap());
+        assert!(!cru.clk_is_enabled(SCLK_UART2).unwrap());
+
+        cru.clk_enable(SCLK_UART2).unwrap();
+        assert!(cru.clk_is_enabled(SCLK_UART2).unwrap());
+
+        cru.clk_disable(SCLK_UART2).unwrap();
+        assert!(!cru.clk_is_enabled(SCLK_UART2).unwrap());
+    }
+
+    #[test]
+    fn uart2_clock_ids_are_only_implemented_for_expected_operations() {
+        let mut registers = vec![0_u32; REGISTER_WORDS];
+        let base = NonNull::new(registers.as_mut_ptr().cast()).unwrap();
+        let mut cru = Cru::new(base, base);
+
+        assert!(matches!(
+            cru.clk_get_rate(PCLK_UART2),
+            Err(ClockError::UnsupportedClock { .. })
+        ));
+        assert!(matches!(
+            cru.clk_enable(ClkId::new(999)),
+            Err(ClockError::UnsupportedClock { .. })
+        ));
+    }
 }
