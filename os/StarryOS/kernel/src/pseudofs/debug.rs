@@ -118,7 +118,11 @@ fn run_rockchip_test_command(data: &[u8]) {
         "clk list" => String::from("names=uart2,uart2-pclk,sdmmc0,sdmmc0-hclk\n"),
         command if command.starts_with("clk get ") => run_clk_get(command),
         command if command.starts_with("clk is-enabled ") => run_clk_is_enabled(command),
+        command if command.starts_with("clk enable ") => run_clk_enable(command),
+        command if command.starts_with("clk disable ") => run_clk_disable(command),
+        command if command.starts_with("clk set ") => run_clk_set(command),
         command if command.starts_with("reset state ") => run_reset_state(command),
+        command if command.starts_with("reset deassert ") => run_reset_deassert(command),
         command if command.starts_with("sysreg read ") => run_sysreg_read(command),
         _ => String::from("ERR EINVAL unknown command\n"),
     };
@@ -184,29 +188,152 @@ fn run_clk_is_enabled(command: &str) -> alloc::string::String {
 }
 
 #[cfg(feature = "rk3576-test")]
+fn run_clk_enable(command: &str) -> alloc::string::String {
+    use alloc::string::String;
+
+    let name = command_argument(command, "clk enable ");
+    let Some(id) = clock_id(name) else {
+        return String::from("ERR EPERM clock not whitelisted\n");
+    };
+    if let Err(err) = ax_driver::soc::rk3576_clk_enable(id) {
+        return alloc::format!("ERR {err}\n");
+    }
+    match ax_driver::soc::rk3576_clk_is_enabled(id) {
+        Ok(enabled) => alloc::format!(
+            "OK clk_enable name={name} enabled={}\n",
+            u8::from(enabled)
+        ),
+        Err(err) => alloc::format!("ERR {err}\n"),
+    }
+}
+
+#[cfg(feature = "rk3576-test")]
+fn run_clk_disable(command: &str) -> alloc::string::String {
+    use alloc::string::String;
+
+    let name = command_argument(command, "clk disable ");
+    if name != "uart2" {
+        return String::from("ERR EPERM clock not whitelisted\n");
+    }
+    let id = CLK_UART2;
+    let before = match ax_driver::soc::rk3576_clk_is_enabled(id) {
+        Ok(enabled) => enabled,
+        Err(err) => return alloc::format!("ERR {err}\n"),
+    };
+    if let Err(err) = ax_driver::soc::rk3576_clk_disable(id) {
+        return alloc::format!("ERR {err}\n");
+    }
+    let observed = match ax_driver::soc::rk3576_clk_is_enabled(id) {
+        Ok(enabled) => enabled,
+        Err(err) => return alloc::format!("ERR {err}\n"),
+    };
+    if before {
+        if let Err(err) = ax_driver::soc::rk3576_clk_enable(id) {
+            return alloc::format!("ERR {err} restore failed\n");
+        }
+    }
+    let restored = match ax_driver::soc::rk3576_clk_is_enabled(id) {
+        Ok(enabled) => enabled,
+        Err(err) => return alloc::format!("ERR {err}\n"),
+    };
+    if observed || restored != before {
+        return alloc::format!(
+            "ERR EIO clk_disable observed={} restored={}\n",
+            u8::from(observed),
+            u8::from(restored)
+        );
+    }
+    alloc::format!(
+        "OK clk_disable name=uart2 observed={} restored={}\n",
+        u8::from(observed),
+        u8::from(restored)
+    )
+}
+
+#[cfg(feature = "rk3576-test")]
+fn run_clk_set(command: &str) -> alloc::string::String {
+    use alloc::string::String;
+
+    const UART2_RATE_HZ: u64 = 24_000_000;
+
+    let rest = command_argument(command, "clk set ");
+    let mut parts = rest.split_whitespace();
+    let name = parts.next().unwrap_or("");
+    let rate_text = parts.next().unwrap_or("");
+    if name != "uart2" {
+        return String::from("ERR EPERM clock not whitelisted\n");
+    }
+    let rate_hz = match rate_text.parse::<u64>() {
+        Ok(rate_hz) => rate_hz,
+        Err(_) => return String::from("ERR EINVAL rate not allowed\n"),
+    };
+    if rate_hz != UART2_RATE_HZ {
+        return String::from("ERR EINVAL rate not allowed\n");
+    }
+    match ax_driver::soc::rk3576_clk_set_rate(CLK_UART2, rate_hz) {
+        Ok(actual) => alloc::format!("OK clk_set name=uart2 hz={actual}\n"),
+        Err(err) => alloc::format!("ERR {err}\n"),
+    }
+}
+
+#[cfg(feature = "rk3576-test")]
+const DEFERRED_RESET_IDS: [u64; 5] = [536, 537, 538, 539, 540];
+
+#[cfg(feature = "rk3576-test")]
+fn parse_reset_id(text: &str) -> Option<u64> {
+    text.strip_prefix("0x")
+        .map_or_else(|| text.parse::<u64>(), |hex| u64::from_str_radix(hex, 16))
+        .ok()
+}
+
+#[cfg(feature = "rk3576-test")]
+fn check_reset_id(id: u64) -> Result<(), &'static str> {
+    if id == RST_SDMMC0 {
+        Ok(())
+    } else if DEFERRED_RESET_IDS.contains(&id) {
+        Err("EPERM reset not whitelisted")
+    } else {
+        Err("EINVAL unsupported reset")
+    }
+}
+
+#[cfg(feature = "rk3576-test")]
 fn run_reset_state(command: &str) -> alloc::string::String {
     use alloc::string::String;
 
-    const DEFERRED_IDS: [u64; 5] = [536, 537, 538, 539, 540];
-
     let text = command_argument(command, "reset state ");
-    let id = match text
-        .strip_prefix("0x")
-        .map_or_else(|| text.parse::<u64>(), |hex| u64::from_str_radix(hex, 16))
-    {
-        Ok(id) => id,
-        Err(_) => return String::from("ERR EINVAL reset id\n"),
+    let Some(id) = parse_reset_id(text) else {
+        return String::from("ERR EINVAL reset id\n");
     };
-    if id != RST_SDMMC0 {
-        return if DEFERRED_IDS.contains(&id) {
-            String::from("ERR EPERM reset not whitelisted\n")
-        } else {
-            String::from("ERR EINVAL unsupported reset\n")
-        };
+    if let Err(err) = check_reset_id(id) {
+        return alloc::format!("ERR {err}\n");
     }
     match ax_driver::soc::rk3576_reset_is_asserted(id) {
         Ok(asserted) => alloc::format!(
             "OK reset_state id={id} asserted={}\n",
+            u8::from(asserted)
+        ),
+        Err(err) => alloc::format!("ERR {err}\n"),
+    }
+}
+
+#[cfg(feature = "rk3576-test")]
+fn run_reset_deassert(command: &str) -> alloc::string::String {
+    use alloc::string::String;
+
+    let text = command_argument(command, "reset deassert ");
+    let Some(id) = parse_reset_id(text) else {
+        return String::from("ERR EINVAL reset id\n");
+    };
+    if let Err(err) = check_reset_id(id) {
+        return alloc::format!("ERR {err}\n");
+    }
+    if let Err(err) = ax_driver::soc::rk3576_reset_deassert(id) {
+        return alloc::format!("ERR {err}\n");
+    }
+    match ax_driver::soc::rk3576_reset_is_asserted(id) {
+        Ok(asserted) => alloc::format!(
+            "OK reset_deassert id={id} asserted={}\n",
             u8::from(asserted)
         ),
         Err(err) => alloc::format!("ERR {err}\n"),
