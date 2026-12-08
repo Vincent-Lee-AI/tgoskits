@@ -179,6 +179,151 @@ static void check_clk(unsigned long long expect_hz)
     printf("RK4D_CLK name=uart2 hz=%llu ok\n", actual_hz);
 }
 
+static int parse_hex_ulong(const char *text, unsigned long *value)
+{
+    char *end = NULL;
+
+    errno = 0;
+    *value = strtoul(text, &end, 16);
+    if (errno != 0 || end == text || *end != '\0') {
+        return -1;
+    }
+    return 0;
+}
+
+static int sysreg_read_offset(unsigned long offset, unsigned long *value,
+                              char *response, size_t capacity)
+{
+    char command[64];
+    char prefix[96];
+    int length;
+
+    length = snprintf(command, sizeof(command), "sysreg read pmu0-grf 0x%lx", offset);
+    if (length < 0 || (size_t)length >= sizeof(command)) {
+        snprintf(response, capacity, "command format error");
+        return -1;
+    }
+    if (bridge_command(command, response, capacity) < 0) {
+        snprintf(response, capacity, "bridge access failed: %s", strerror(errno));
+        return -1;
+    }
+
+    length = snprintf(prefix, sizeof(prefix),
+                      "OK sysreg_read region=pmu0-grf offset=0x%lx value=0x",
+                      offset);
+    if (length < 0 || (size_t)length >= sizeof(prefix)) {
+        snprintf(response, capacity, "prefix format error");
+        return -1;
+    }
+    if (strncmp(response, prefix, (size_t)length) != 0 ||
+        parse_hex_ulong(response + length, value) != 0) {
+        return -1;
+    }
+    return 0;
+}
+
+static int expect_bridge(const char *case_name, const char *command,
+                         const char *expected, const char *label)
+{
+    char buffer[BRIDGE_BUFFER];
+
+    if (bridge_command(command, buffer, sizeof(buffer)) < 0) {
+        fail(case_name, "%s: bridge access failed: %s", label, strerror(errno));
+        return -1;
+    }
+    if (strcmp(buffer, expected) != 0) {
+        fail(case_name, "%s: expected \"%s\", got \"%s\"", label, expected, buffer);
+        return -1;
+    }
+    return 0;
+}
+
+static int check_sysreg_whitelist(unsigned long *value_0x40)
+{
+    static const unsigned long offsets[] = {0x0, 0x4, 0x8, 0x40};
+    char response[BRIDGE_BUFFER];
+    size_t index;
+
+    for (index = 0; index < sizeof(offsets) / sizeof(offsets[0]); index++) {
+        unsigned long first = 0;
+        unsigned long second = 0;
+
+        if (sysreg_read_offset(offsets[index], &first, response, sizeof(response)) != 0) {
+            fail("sysreg_whitelist", "offset=0x%lx first read: %s", offsets[index], response);
+            return -1;
+        }
+        if (sysreg_read_offset(offsets[index], &second, response, sizeof(response)) != 0) {
+            fail("sysreg_whitelist", "offset=0x%lx second read: %s", offsets[index], response);
+            return -1;
+        }
+        if (first != second) {
+            fail("sysreg_whitelist", "offset=0x%lx unstable: first=0x%lx second=0x%lx",
+                 offsets[index], first, second);
+            return -1;
+        }
+        if (offsets[index] == 0x40UL) {
+            *value_0x40 = first;
+        }
+    }
+
+    printf("RK4D_SYSREG_WHITELIST ok offsets=0x0,0x4,0x8,0x40\n");
+    return 0;
+}
+
+static int check_sysreg_reject(void)
+{
+    static const struct {
+        const char *command;
+        const char *expected;
+        const char *label;
+    } cases[] = {
+        {"sysreg read pmu0-grf 0x1000", "ERR EPERM offset not whitelisted", "offset 0x1000"},
+        {"sysreg read pmu0-grf 0xffc", "ERR EPERM offset not whitelisted", "offset 0xffc"},
+        {"sysreg read pmu0-grf 0x41", "ERR EINVAL unaligned offset", "offset 0x41"},
+        {"sysreg read foo 0x40", "ERR EPERM region not whitelisted", "region foo"},
+        {"sysreg read pmu0-grf zz", "ERR EINVAL offset", "offset zz"},
+    };
+    size_t index;
+
+    for (index = 0; index < sizeof(cases) / sizeof(cases[0]); index++) {
+        if (expect_bridge("sysreg_reject", cases[index].command,
+                          cases[index].expected, cases[index].label) != 0) {
+            return -1;
+        }
+    }
+
+    printf("RK4D_SYSREG_REJECT ok eperm=0x1000,0xffc einval=0x41 region=foo syntax=zz\n");
+    return 0;
+}
+
+static int check_sysreg_readonly(void)
+{
+    if (expect_bridge("sysreg_readonly", "sysreg write pmu0-grf 0x40 0x1",
+                      "ERR EINVAL unknown command", "write") != 0) {
+        return -1;
+    }
+
+    printf("RK4D_SYSREG_READONLY ok write=unknown-command\n");
+    return 0;
+}
+
+static void check_sysreg(void)
+{
+    unsigned long value = 0;
+
+    if (check_sysreg_whitelist(&value) != 0) {
+        return;
+    }
+    if (check_sysreg_reject() != 0) {
+        return;
+    }
+    if (check_sysreg_readonly() != 0) {
+        return;
+    }
+
+    printf("RK4D_SYSREG_SLICE_OK value=0x%lx\n", value);
+}
+
 static int write_all(int fd, const unsigned char *buffer, size_t length)
 {
     size_t written = 0;
@@ -536,6 +681,7 @@ int main(int argc, char **argv)
     check_device();
     check_bridge();
     check_clk(expect_hz);
+    check_sysreg();
     check_uart_loopback();
 
     if (failures != 0) {
