@@ -58,7 +58,7 @@ mod cv181x_clock;
 pub use rockchip::{
     rk3576_clk_disable, rk3576_clk_enable, rk3576_clk_get_rate, rk3576_clk_is_enabled,
     rk3576_clk_set_rate, rk3576_reset_deassert, rk3576_reset_is_asserted, rk3576_sysreg_read,
-    rk3576_timer_clear_pending, rk3576_timer_info, rk3576_timer_mode, rk3576_timer_oneshot,
-    rk3576_timer_pending, rk3576_timer_read, rk3576_timer_restore, rk3576_timer_stop,
-    rk3576_uart2_clock_hz, Rk3576TimerInfo,
+    rk3576_timer_ack_irq, rk3576_timer_clear_pending, rk3576_timer_info, rk3576_timer_mode,
+    rk3576_timer_oneshot, rk3576_timer_pending, rk3576_timer_read, rk3576_timer_restore,
+    rk3576_timer_stop, rk3576_uart2_clock_hz, Rk3576TimerInfo,
 };

@@ -14,9 +14,13 @@
 
 #[cfg(feature = "rk3576-test")]
 use ax_sync::RawSpinLock;
+#[cfg(feature = "rk3576-test")]
+use core::sync::atomic::{AtomicUsize, Ordering};
 use log::info;
 use rdrive::{probe::OnProbeError, register::ProbeFdt};
 use rockchip_soc::Rk3576Timer;
+#[cfg(feature = "rk3576-test")]
+use rockchip_soc::rk3576::timer::INT_STATUS;
 #[cfg(feature = "rk3576-test")]
 use rockchip_soc::{TimerError, TimerMode};
 
@@ -27,6 +31,10 @@ use crate::mmio::iomap;
 /// model does not, so the root gate is enabled explicitly.
 const CLK_TIMER0_ROOT: usize = 175;
 const CRU_CLOCK_NAME: &str = "rk3576-cru-clock";
+
+/// CH0 base mapped by the probe, used for lock-free IRQ acknowledgement.
+#[cfg(feature = "rk3576-test")]
+static TIMER_IRQ_BASE: AtomicUsize = AtomicUsize::new(0);
 
 crate::model_register!(
     name: "Rockchip RK3576 Timer",
@@ -64,7 +72,10 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
     timer_clk.enable()?;
     let hz = timer_clk.rate()?;
 
-    let irq = resolve_irq(&info)?;
+    #[cfg(feature = "rk3576-test")]
+    let (irq_domain, irq) = resolve_irq(&info)?;
+    #[cfg(not(feature = "rk3576-test"))]
+    let (_, irq) = resolve_irq(&info)?;
     let base = base_reg.address as usize;
     let size = base_reg.size.unwrap_or(0x20) as usize;
     let mmio = iomap(base, size)?;
@@ -83,9 +94,12 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
         timer,
         base,
         hz,
+        irq_domain,
         irq,
         revision,
     ));
+    #[cfg(feature = "rk3576-test")]
+    TIMER_IRQ_BASE.store(base, Ordering::Relaxed);
     #[cfg(not(feature = "rk3576-test"))]
     drop(plat_dev);
 
@@ -115,7 +129,7 @@ fn enable_cru_clock(id: usize) -> Result<(), OnProbeError> {
 }
 
 /// Translates the DT interrupt through the registered interrupt controller.
-fn resolve_irq(info: &rdrive::register::FdtInfo<'_>) -> Result<u32, OnProbeError> {
+fn resolve_irq(info: &rdrive::register::FdtInfo<'_>) -> Result<(u16, u32), OnProbeError> {
     let interrupt = info.interrupts().into_iter().next().ok_or_else(|| {
         OnProbeError::other(alloc::format!(
             "[{}] has no interrupts",
@@ -144,7 +158,7 @@ fn resolve_irq(info: &rdrive::register::FdtInfo<'_>) -> Result<u32, OnProbeError
         ))
     })?;
     intc.translate_fdt(&interrupt.specifier)
-        .map(|translation| translation.id.hwirq.0)
+        .map(|translation| (translation.id.domain.0, translation.id.hwirq.0))
         .map_err(|error| {
             OnProbeError::other(alloc::format!(
                 "[{}] failed to translate interrupt: {error:?}",
@@ -160,6 +174,7 @@ pub(crate) struct Rk3576TimerTest {
     inner: RawSpinLock<Rk3576Timer>,
     base: usize,
     hz: u64,
+    irq_domain: u16,
     irq: u32,
     revision: u32,
 }
@@ -169,6 +184,7 @@ pub struct Rk3576TimerInfo {
     pub base: usize,
     pub hz: u64,
     pub source: &'static str,
+    pub irq_domain: u16,
     pub irq: u32,
     pub mode: &'static str,
     pub revision: u32,
@@ -181,6 +197,7 @@ impl Rk3576TimerTest {
         timer: Rk3576Timer,
         base: usize,
         hz: u64,
+        irq_domain: u16,
         irq: u32,
         revision: u32,
     ) -> Self {
@@ -189,6 +206,7 @@ impl Rk3576TimerTest {
             inner: RawSpinLock::new(timer),
             base,
             hz,
+            irq_domain,
             irq,
             revision,
         }
@@ -205,6 +223,7 @@ impl Rk3576TimerTest {
             base: self.base,
             hz: self.hz,
             source: timer_source(self.hz),
+            irq_domain: self.irq_domain,
             irq: self.irq,
             mode: timer_mode_name(self.lock().mode()),
             revision: self.revision,
@@ -335,4 +354,20 @@ pub fn rk3576_timer_restore() -> Result<(), &'static str> {
 #[cfg(feature = "rk3576-test")]
 pub fn rk3576_timer_mode() -> Result<&'static str, &'static str> {
     with_timer_test(|timer| Ok(timer.mode()))
+}
+
+/// Acknowledges the timer event from IRQ context.
+///
+/// This only performs the W1C write to `INT_STATUS`; it must not take the
+/// provider lock because the interrupted context may already hold it.
+#[cfg(feature = "rk3576-test")]
+pub fn rk3576_timer_ack_irq() {
+    let base = TIMER_IRQ_BASE.load(Ordering::Relaxed);
+    if base != 0 {
+        // SAFETY: the probe mapped the CH0 block and this is the documented
+        // write-one-to-clear status register.
+        unsafe {
+            core::ptr::write_volatile((base + INT_STATUS as usize) as *mut u32, 1);
+        }
+    }
 }

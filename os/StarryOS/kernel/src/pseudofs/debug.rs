@@ -128,6 +128,7 @@ fn run_rockchip_test_command(data: &[u8]) {
         "timer read" => run_timer_read(),
         command if command.starts_with("timer sample") => run_timer_sample(command),
         command if command.starts_with("timer oneshot") => run_timer_oneshot(command),
+        command if command.starts_with("timer irq-test") => run_timer_irq_test(command),
         _ => String::from("ERR EINVAL unknown command\n"),
     };
     *ROCKCHIP_TEST_RESULT.lock() = response;
@@ -530,6 +531,118 @@ fn run_timer_oneshot(command: &str) -> alloc::string::String {
 
     alloc::format!(
         "OK timer_oneshot us={us} ticks={ticks} pending=1 elapsed_us={elapsed_us} mode={mode}\n"
+    )
+}
+
+/// Timestamp and count of the timer IRQ, written from interrupt context.
+#[cfg(feature = "rk3576-test")]
+static TIMER_IRQ_COUNT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+#[cfg(feature = "rk3576-test")]
+static TIMER_IRQ_STAMP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Registers GIC SPI 45, runs one user-defined event, and reports the
+/// interrupt count plus a quiet-window check.
+#[cfg(feature = "rk3576-test")]
+fn run_timer_irq_test(command: &str) -> alloc::string::String {
+    use alloc::string::String;
+    use ax_runtime::hal::irq::{
+        AutoEnable, HwIrq, IrqDomainId, IrqId, IrqRequest, IrqReturn, disable_irq, enable_irq,
+        free_irq, request_irq, synchronize_irq,
+    };
+    use core::sync::atomic::Ordering;
+
+    let us = match command.split_whitespace().nth(2) {
+        Some(value) => match value.parse::<u64>() {
+            Ok(us) if (100..=1_000_000).contains(&us) => us,
+            _ => return String::from("ERR EINVAL timer range\n"),
+        },
+        None => return String::from("ERR EINVAL timer command\n"),
+    };
+    let info = match ax_driver::soc::rk3576_timer_info() {
+        Ok(info) => info,
+        Err(err) => return String::from(err) + "\n",
+    };
+    let ref_hz = ax_cpu::timer::counter_frequency();
+    if ref_hz == 0 {
+        return String::from("ERR EIO timer not found\n");
+    }
+
+    TIMER_IRQ_COUNT.store(0, Ordering::Relaxed);
+    TIMER_IRQ_STAMP.store(0, Ordering::Relaxed);
+
+    let request = IrqRequest::new(|_ctx| {
+        TIMER_IRQ_COUNT.fetch_add(1, Ordering::Relaxed);
+        TIMER_IRQ_STAMP.store(ax_cpu::timer::physical_counter(), Ordering::Relaxed);
+        ax_driver::soc::rk3576_timer_ack_irq();
+        IrqReturn::Handled
+    })
+    .auto_enable(AutoEnable::No);
+    let irq = IrqId::new(IrqDomainId(info.irq_domain), HwIrq(info.irq));
+    let handle = match request_irq(irq, request) {
+        Ok(handle) => handle,
+        Err(_) => return String::from("ERR EIO timer irq\n"),
+    };
+
+    let _ = ax_driver::soc::rk3576_timer_stop();
+    let _ = ax_driver::soc::rk3576_timer_clear_pending();
+    if enable_irq(handle).is_err() {
+        let _ = free_irq(handle);
+        let _ = ax_driver::soc::rk3576_timer_restore();
+        return String::from("ERR EIO timer irq\n");
+    }
+
+    let start = ax_cpu::timer::physical_counter();
+    if let Err(err) = ax_driver::soc::rk3576_timer_oneshot(us) {
+        let _ = disable_irq(handle);
+        let _ = free_irq(handle);
+        let _ = ax_driver::soc::rk3576_timer_restore();
+        return String::from(err) + "\n";
+    }
+
+    let timeout_ticks = (us.saturating_add(100_000) as u128 * ref_hz as u128 / 1_000_000) as u64;
+    let mut count = 0;
+    while count == 0 {
+        count = TIMER_IRQ_COUNT.load(Ordering::Relaxed);
+        if ax_cpu::timer::physical_counter().saturating_sub(start) >= timeout_ticks {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+
+    let stamp = TIMER_IRQ_STAMP.load(Ordering::Relaxed);
+    let latency_us = if stamp > start {
+        ((stamp - start) as u128 * 1_000_000 / ref_hz as u128) as u64
+    } else {
+        0
+    };
+
+    // Keep the IRQ enabled for a short quiet window: a missing source
+    // acknowledgement would retrigger the level IRQ immediately.
+    let quiet_deadline = (ax_cpu::timer::physical_counter() as u128
+        + (ref_hz as u128 * 2_000 / 1_000_000))
+        as u64;
+    while ax_cpu::timer::physical_counter() < quiet_deadline {
+        core::hint::spin_loop();
+    }
+    let quiet = TIMER_IRQ_COUNT.load(Ordering::Relaxed) == count;
+
+    let _ = disable_irq(handle);
+    let _ = synchronize_irq(handle);
+    let _ = ax_driver::soc::rk3576_timer_clear_pending();
+    let _ = ax_driver::soc::rk3576_timer_stop();
+    let _ = ax_driver::soc::rk3576_timer_restore();
+    let _ = free_irq(handle);
+
+    if count == 0 {
+        return String::from("ERR ETIMEDOUT timer irq\n");
+    }
+    let mode = match ax_driver::soc::rk3576_timer_mode() {
+        Ok(mode) => mode,
+        Err(err) => return String::from(err) + "\n",
+    };
+    alloc::format!(
+        "OK timer_irq us={us} count={count} latency_us={latency_us} quiet={} mode={mode}\n",
+        u8::from(quiet)
     )
 }
 

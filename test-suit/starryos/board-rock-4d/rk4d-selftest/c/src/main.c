@@ -520,6 +520,52 @@ static void check_timer(void)
         printf("RK4D_TIMER_RESTORE_OK mode=free-run mono=1\n");
     }
 
+    {
+        unsigned long long count = 0;
+        unsigned long long latency_us = 0;
+        unsigned long long quiet = 0;
+        unsigned long long max_latency = 0;
+        int round;
+
+        for (round = 0; round < 3; round++) {
+            if (bridge_command("timer irq-test 1000", buffer, sizeof(buffer)) < 0) {
+                fail("timer_irq", "round=%d bridge failed: %s", round, strerror(errno));
+                return;
+            }
+            if (strncmp(buffer, "OK timer_irq ", 13) != 0) {
+                fail("timer_irq", "round=%d unexpected response: %s", round, buffer);
+                return;
+            }
+            if (bridge_field_ull(buffer, " count=", &count) != 0 || count != 1) {
+                fail("timer_irq", "round=%d unexpected count: %s", round, buffer);
+                return;
+            }
+            if (bridge_field_ull(buffer, " latency_us=", &latency_us) != 0) {
+                fail("timer_irq", "round=%d missing latency: %s", round, buffer);
+                return;
+            }
+            if (latency_us < 500 || latency_us > 5000) {
+                fail("timer_irq", "round=%d latency_us=%llu outside 500..5000",
+                     round, latency_us);
+                return;
+            }
+            if (bridge_field_ull(buffer, " quiet=", &quiet) != 0 || quiet != 1) {
+                fail("timer_irq", "round=%d retrigger while enabled: %s", round, buffer);
+                return;
+            }
+            if (bridge_field_text(buffer, " mode=", mode, sizeof(mode)) != 0 ||
+                strcmp(mode, "free-run") != 0) {
+                fail("timer_irq", "round=%d mode not restored: %s", round, buffer);
+                return;
+            }
+            if (latency_us > max_latency) {
+                max_latency = latency_us;
+            }
+        }
+        printf("RK4D_TIMER_IRQ_OK rounds=3 count=1 max_latency_us=%llu\n", max_latency);
+        printf("RK4D_TIMER_IRQ_QUIET_OK quiet=1\n");
+    }
+
     printf("RK4D_TIMER_SLICE_OK\n");
 }
 
