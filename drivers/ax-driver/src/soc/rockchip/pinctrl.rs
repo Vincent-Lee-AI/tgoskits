@@ -305,11 +305,11 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
     Ok(())
 }
 
-fn live_fdt() -> Result<&'static Fdt, OnProbeError> {
+pub(crate) fn live_fdt() -> Result<&'static Fdt, OnProbeError> {
     rdrive::fdt_ref().ok_or_else(|| OnProbeError::other("live FDT not found"))
 }
 
-fn map_phandle_reg(
+pub(crate) fn map_phandle_reg(
     fdt: &Fdt,
     phandle: Phandle,
     context: &str,

@@ -13,15 +13,16 @@
 // limitations under the License.
 
 use ax_sync::RawSpinLock;
+use fdt_edit::Phandle;
 use log::info;
 use rdrive::{probe::OnProbeError, register::ProbeFdt};
 use rockchip_soc::{Cru, SocType};
 
 use super::{ClkDrv, ResetDrv};
-use crate::mmio::iomap;
-
-const RK3576_PMU0_GRF_BASE: usize = 0x2602_4000;
-const RK3576_PMU0_GRF_SIZE: usize = 0x1000;
+use crate::{
+    mmio::iomap,
+    soc::rockchip::pinctrl::{live_fdt, map_phandle_reg},
+};
 
 crate::model_register!(
     name: "Rockchip RK3576 CRU",
@@ -42,17 +43,30 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
             OnProbeError::other(alloc::format!("[{}] has no reg", info.node.name()))
         })?;
 
+    let fdt = live_fdt()?;
+    let grf_phandle = info
+        .node
+        .as_node()
+        .get_property("rockchip,grf")
+        .and_then(|prop| prop.get_u32())
+        .map(Phandle::from)
+        .ok_or_else(|| {
+            OnProbeError::other(alloc::format!("[{}] has no rockchip,grf", info.node.name()))
+        })?;
+    let grf_base = map_phandle_reg(fdt, grf_phandle, "cru rockchip,grf")?;
+
     info!(
-        "RK3576 CRU reg: addr={:#x}, size={:#x}",
+        "RK3576 CRU reg: addr={:#x}, size={:#x}, rockchip,grf={:?}, grf_addr={:#x}",
         base_reg.address as usize,
-        base_reg.size.unwrap_or(0)
+        base_reg.size.unwrap_or(0),
+        grf_phandle,
+        grf_base.as_ptr() as usize
     );
 
     let mmio_base = iomap(
         base_reg.address as usize,
         base_reg.size.unwrap_or(0x50000) as usize,
     )?;
-    let grf_base = iomap(RK3576_PMU0_GRF_BASE, RK3576_PMU0_GRF_SIZE)?;
     let cru = alloc::sync::Arc::new(RawSpinLock::new(Cru::new(
         SocType::Rk3576,
         mmio_base,
