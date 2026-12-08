@@ -134,7 +134,7 @@ static void check_bridge(void)
         fail("bridge", "clk list read failed");
         return;
     }
-    if (strcmp(buffer, "names=uart2") != 0) {
+    if (strcmp(buffer, "names=uart2,uart2-pclk,sdmmc0,sdmmc0-hclk") != 0) {
         fail("bridge", "unexpected clk list response: %s", buffer);
         return;
     }
@@ -148,7 +148,8 @@ static void check_bridge(void)
         return;
     }
 
-    printf("RK4D_BRIDGE version=1 soc=rk3576 names=uart2 ok\n");
+    printf("RK4D_BRIDGE version=1 soc=rk3576 "
+           "names=uart2,uart2-pclk,sdmmc0,sdmmc0-hclk ok\n");
 }
 
 static void check_clk(unsigned long long expect_hz)
@@ -236,6 +237,68 @@ static int expect_bridge(const char *case_name, const char *command,
         return -1;
     }
     return 0;
+}
+
+static void check_cru(void)
+{
+    char buffer[BRIDGE_BUFFER];
+    const char *sd_prefix = "OK clk_get name=sdmmc0 hz=";
+    unsigned long long sd_hz;
+    char *end = NULL;
+
+    if (expect_bridge("cru_clk", "clk get uart2",
+                      "OK clk_get name=uart2 hz=24000000", "uart2 rate") != 0) {
+        return;
+    }
+    printf("RK4D_CRU_CLK_OK name=uart2 hz=24000000\n");
+
+    if (bridge_command("clk get sdmmc0", buffer, sizeof(buffer)) < 0) {
+        fail("cru_clk", "clk get sdmmc0 failed");
+        return;
+    }
+    if (strncmp(buffer, sd_prefix, strlen(sd_prefix)) != 0) {
+        fail("cru_clk", "unexpected sdmmc0 response: %s", buffer);
+        return;
+    }
+    errno = 0;
+    sd_hz = strtoull(buffer + strlen(sd_prefix), &end, 10);
+    if (errno != 0 || end == buffer + strlen(sd_prefix) || *end != '\0' || sd_hz == 0) {
+        fail("cru_clk", "cannot parse sdmmc0 rate: %s", buffer);
+        return;
+    }
+    printf("RK4D_CRU_SD_OK name=sdmmc0 hz=%llu\n", sd_hz);
+
+    if (expect_bridge("cru_gate", "clk is-enabled uart2",
+                      "OK clk_is_enabled name=uart2 enabled=1", "uart2 enabled") != 0 ||
+        expect_bridge("cru_gate", "clk disable uart2",
+                      "OK clk_disable name=uart2 observed=0 restored=1", "uart2 gate") != 0) {
+        return;
+    }
+    printf("RK4D_CRU_GATE_OK name=uart2 observed=0 restored=1\n");
+
+    if (expect_bridge("cru_rate", "clk set uart2 24000000",
+                      "OK clk_set name=uart2 hz=24000000", "uart2 set rate") != 0) {
+        return;
+    }
+    printf("RK4D_CRU_RATE_OK name=uart2 hz=24000000\n");
+
+    if (expect_bridge("cru_reset", "reset state 690",
+                      "OK reset_state id=690 asserted=0", "reset 690 state") != 0 ||
+        expect_bridge("cru_reset", "reset deassert 690",
+                      "OK reset_deassert id=690 asserted=0", "reset 690 deassert") != 0) {
+        return;
+    }
+    printf("RK4D_CRU_RESET_OK id=690 asserted=0\n");
+
+    if (expect_bridge("cru_unsupported", "clk get uart2-pclk",
+                      "ERR EINVAL unsupported clock", "uart2-pclk") != 0 ||
+        expect_bridge("cru_unsupported", "reset state 9999",
+                      "ERR EINVAL unsupported reset", "unknown reset") != 0) {
+        return;
+    }
+    printf("RK4D_CRU_UNSUPPORTED_OK clk=uart2-pclk reset=9999\n");
+
+    printf("RK4D_CRU_SLICE_OK\n");
 }
 
 static int check_sysreg_whitelist(unsigned long *value_0x40)
@@ -681,6 +744,7 @@ int main(int argc, char **argv)
     check_device();
     check_bridge();
     check_clk(expect_hz);
+    check_cru();
     check_sysreg();
     check_uart_loopback();
 
