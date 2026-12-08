@@ -192,6 +192,78 @@ static int parse_hex_ulong(const char *text, unsigned long *value)
     return 0;
 }
 
+static int bridge_field_ull(const char *buffer, const char *key,
+                            unsigned long long *value)
+{
+    const char *start = strstr(buffer, key);
+    char *end = NULL;
+
+    if (start == NULL) {
+        return -1;
+    }
+    start += strlen(key);
+    errno = 0;
+    *value = strtoull(start, &end, 10);
+    if (errno != 0 || end == start) {
+        return -1;
+    }
+    return 0;
+}
+
+static int bridge_field_ll(const char *buffer, const char *key, long long *value)
+{
+    const char *start = strstr(buffer, key);
+    char *end = NULL;
+
+    if (start == NULL) {
+        return -1;
+    }
+    start += strlen(key);
+    errno = 0;
+    *value = strtoll(start, &end, 10);
+    if (errno != 0 || end == start) {
+        return -1;
+    }
+    return 0;
+}
+
+static int bridge_field_hex(const char *buffer, const char *key,
+                            unsigned long long *value)
+{
+    const char *start = strstr(buffer, key);
+    char *end = NULL;
+
+    if (start == NULL) {
+        return -1;
+    }
+    start += strlen(key);
+    errno = 0;
+    *value = strtoull(start, &end, 16);
+    if (errno != 0 || end == start) {
+        return -1;
+    }
+    return 0;
+}
+
+static int bridge_field_text(const char *buffer, const char *key,
+                             char *value, size_t capacity)
+{
+    const char *start = strstr(buffer, key);
+    size_t length;
+
+    if (start == NULL) {
+        return -1;
+    }
+    start += strlen(key);
+    length = strcspn(start, " \r\n");
+    if (length == 0 || length >= capacity) {
+        return -1;
+    }
+    memcpy(value, start, length);
+    value[length] = '\0';
+    return 0;
+}
+
 static int sysreg_read_offset(unsigned long offset, unsigned long *value,
                               char *response, size_t capacity)
 {
@@ -299,6 +371,102 @@ static void check_cru(void)
     printf("RK4D_CRU_UNSUPPORTED_OK clk=uart2-pclk reset=9999\n");
 
     printf("RK4D_CRU_SLICE_OK\n");
+}
+
+static void check_timer(void)
+{
+    char buffer[BRIDGE_BUFFER];
+    char source[16];
+    char mode[16];
+    unsigned long long base = 0;
+    unsigned long long hz = 0;
+    unsigned long long irq = 0;
+    unsigned long long samples = 0;
+    unsigned long long wraps = 0;
+    unsigned long long mono = 0;
+    unsigned long long sample_hz = 0;
+    long long err_ppm = 0;
+
+    if (bridge_command("timer info", buffer, sizeof(buffer)) < 0) {
+        fail("timer_info", "timer info failed: %s", strerror(errno));
+        return;
+    }
+    if (strncmp(buffer, "OK timer_info ", 14) != 0) {
+        fail("timer_info", "unexpected response: %s", buffer);
+        return;
+    }
+    if (bridge_field_hex(buffer, "base=0x", &base) != 0 || base != 0x2acc0000ULL) {
+        fail("timer_info", "unexpected base: %s", buffer);
+        return;
+    }
+    if (bridge_field_ull(buffer, " hz=", &hz) != 0 || hz == 0) {
+        fail("timer_info", "missing hz: %s", buffer);
+        return;
+    }
+    if (bridge_field_text(buffer, " src=", source, sizeof(source)) != 0) {
+        fail("timer_info", "missing src: %s", buffer);
+        return;
+    }
+    if (bridge_field_ull(buffer, " irq=", &irq) != 0 || irq != 77) {
+        fail("timer_info", "unexpected irq: %s", buffer);
+        return;
+    }
+    if (bridge_field_text(buffer, " mode=", mode, sizeof(mode)) != 0 ||
+        strcmp(mode, "free-run") != 0) {
+        fail("timer_info", "unexpected mode: %s", buffer);
+        return;
+    }
+    if (strcmp(source, "xin24m") == 0) {
+        if (hz != 24000000ULL) {
+            fail("timer_info", "src=xin24m hz=%llu", hz);
+            return;
+        }
+    } else if (strcmp(source, "cpll_div10") == 0) {
+        if (hz != 100000000ULL) {
+            fail("timer_info", "src=cpll_div10 hz=%llu", hz);
+            return;
+        }
+    } else {
+        fail("timer_info", "unknown src=%s", source);
+        return;
+    }
+    printf("RK4D_TIMER_INFO_OK base=0x2acc0000 hz=%llu src=%s irq=77\n", hz, source);
+
+    if (bridge_command("timer sample 32", buffer, sizeof(buffer)) < 0) {
+        fail("timer_mono", "timer sample failed: %s", strerror(errno));
+        return;
+    }
+    if (strncmp(buffer, "OK timer_sample ", 16) != 0) {
+        fail("timer_mono", "unexpected response: %s", buffer);
+        return;
+    }
+    if (bridge_field_ull(buffer, " samples=", &samples) != 0 || samples != 32) {
+        fail("timer_mono", "unexpected sample count: %s", buffer);
+        return;
+    }
+    if (bridge_field_ull(buffer, " wraps=", &wraps) != 0) {
+        fail("timer_mono", "missing wraps: %s", buffer);
+        return;
+    }
+    if (bridge_field_ull(buffer, " mono=", &mono) != 0 || mono != 1) {
+        fail("timer_mono", "samples are not strictly monotonic: %s", buffer);
+        return;
+    }
+    if (bridge_field_ull(buffer, " hz=", &sample_hz) != 0 || sample_hz != hz) {
+        fail("timer_freq", "sample hz mismatch: %s", buffer);
+        return;
+    }
+    if (bridge_field_ll(buffer, " err_ppm=", &err_ppm) != 0) {
+        fail("timer_freq", "missing err_ppm: %s", buffer);
+        return;
+    }
+    if (err_ppm < -10000 || err_ppm > 10000) {
+        fail("timer_freq", "err_ppm=%lld outside +/-10000", err_ppm);
+        return;
+    }
+    printf("RK4D_TIMER_MONO_OK samples=%llu wraps=%llu\n", samples, wraps);
+    printf("RK4D_TIMER_FREQ_OK hz=%llu err_ppm=%lld\n", sample_hz, err_ppm);
+    printf("RK4D_TIMER_SLICE_OK\n");
 }
 
 static int check_sysreg_whitelist(unsigned long *value_0x40)
@@ -745,6 +913,7 @@ int main(int argc, char **argv)
     check_bridge();
     check_clk(expect_hz);
     check_cru();
+    check_timer();
     check_sysreg();
     check_uart_loopback();
 
