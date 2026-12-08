@@ -133,6 +133,9 @@ fn run_rockchip_test_command(data: &[u8]) {
         command if command.starts_with("gic irq-count ") => run_gic_irq_count(command),
         command if command.starts_with("gic affinity ") => run_gic_affinity(command),
         command if command.starts_with("gic ipi-bench ") => run_gic_ipi_bench(command),
+        "pll list" => run_pll_list(),
+        command if command.starts_with("pll get ") => run_pll_get(command),
+        command if command.starts_with("pll lock ") => run_pll_lock(command),
         _ => String::from("ERR EINVAL unknown command\n"),
     };
     *ROCKCHIP_TEST_RESULT.lock() = response;
@@ -150,12 +153,37 @@ const CLK_SDMMC0_HCLK: usize = 304;
 const RST_SDMMC0: u64 = 690;
 
 #[cfg(feature = "rk3576-test")]
+const PLL_BPLL: usize = 1;
+#[cfg(feature = "rk3576-test")]
+const PLL_LPLL: usize = 3;
+#[cfg(feature = "rk3576-test")]
+const PLL_VPLL: usize = 4;
+#[cfg(feature = "rk3576-test")]
+const PLL_AUPLL: usize = 5;
+#[cfg(feature = "rk3576-test")]
+const PLL_CPLL: usize = 6;
+#[cfg(feature = "rk3576-test")]
+const PLL_GPLL: usize = 7;
+#[cfg(feature = "rk3576-test")]
+const PLL_PPLL: usize = 9;
+
+#[cfg(feature = "rk3576-test")]
+const PLL_NAMES: &str = "bpll,lpll,vpll,aupll,cpll,gpll,ppll";
+
+#[cfg(feature = "rk3576-test")]
 fn clock_id(name: &str) -> Option<usize> {
     match name {
         "uart2" => Some(CLK_UART2),
         "uart2-pclk" => Some(CLK_UART2_PCLK),
         "sdmmc0" => Some(CLK_SDMMC0),
         "sdmmc0-hclk" => Some(CLK_SDMMC0_HCLK),
+        "bpll" => Some(PLL_BPLL),
+        "lpll" => Some(PLL_LPLL),
+        "vpll" => Some(PLL_VPLL),
+        "aupll" => Some(PLL_AUPLL),
+        "cpll" => Some(PLL_CPLL),
+        "gpll" => Some(PLL_GPLL),
+        "ppll" => Some(PLL_PPLL),
         _ => None,
     }
 }
@@ -281,6 +309,53 @@ fn run_clk_set(command: &str) -> alloc::string::String {
     }
     match ax_driver::soc::rk3576_clk_set_rate(CLK_UART2, rate_hz) {
         Ok(actual) => alloc::format!("OK clk_set name=uart2 hz={actual}\n"),
+        Err(err) => alloc::format!("ERR {err}\n"),
+    }
+}
+
+#[cfg(feature = "rk3576-test")]
+fn run_pll_list() -> alloc::string::String {
+    alloc::format!("OK pll_list names={PLL_NAMES}\n")
+}
+
+#[cfg(feature = "rk3576-test")]
+fn pll_mode_name(mode: u32) -> &'static str {
+    match mode {
+        0 => "slow",
+        1 => "normal",
+        2 => "deep",
+        _ => "unknown",
+    }
+}
+
+#[cfg(feature = "rk3576-test")]
+fn run_pll_get(command: &str) -> alloc::string::String {
+    let name = command_argument(command, "pll get ");
+    match ax_driver::soc::rk3576_pll_info(name) {
+        Ok(info) => alloc::format!(
+            "OK pll_get name={name} hz={} mode={} locked={} pwrdn={} m={} p={} s={} k={}\n",
+            info.rate_hz,
+            pll_mode_name(info.mode),
+            u8::from(info.locked),
+            u8::from(info.powered_down),
+            info.m,
+            info.p,
+            info.s,
+            info.k
+        ),
+        Err(err) => alloc::format!("ERR {err}\n"),
+    }
+}
+
+#[cfg(feature = "rk3576-test")]
+fn run_pll_lock(command: &str) -> alloc::string::String {
+    let name = command_argument(command, "pll lock ");
+    match ax_driver::soc::rk3576_pll_info(name) {
+        Ok(info) => alloc::format!(
+            "OK pll_lock name={name} locked={} pwrdn={}\n",
+            u8::from(info.locked),
+            u8::from(info.powered_down)
+        ),
         Err(err) => alloc::format!("ERR {err}\n"),
     }
 }

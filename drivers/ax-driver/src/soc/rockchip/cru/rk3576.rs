@@ -16,10 +16,11 @@ use ax_sync::RawSpinLock;
 use fdt_edit::Phandle;
 use log::info;
 use rdrive::{probe::OnProbeError, register::ProbeFdt};
-use rockchip_soc::{Cru, SocType};
-
+#[cfg(feature = "rk3576-test")]
+use rockchip_soc::rk3576::{PllId, PllInfo};
 #[cfg(feature = "rk3576-test")]
 use rockchip_soc::{ClkId, ClockOp, ClockResult, ResetResult, RstId};
+use rockchip_soc::{Cru, SocType};
 
 use super::{ClkDrv, ResetDrv};
 use crate::{
@@ -159,6 +160,13 @@ impl Rk3576CruTest {
 
     pub(crate) fn reset_is_asserted(&self, id: u64) -> ResetResult<bool> {
         super::lock_cru(&self.inner).reset_is_asserted(RstId::new(id))
+    }
+
+    pub(crate) fn pll_info(&self, name: &str) -> Result<PllInfo, &'static str> {
+        let id = PllId::from_name(name).ok_or("EINVAL unknown pll")?;
+        super::lock_cru(&self.inner)
+            .pll_info(id)
+            .map_err(super::clock_error)
     }
 }
 

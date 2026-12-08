@@ -229,3 +229,8 @@ pub fn rk3576_reset_deassert(id: u64) -> Result<(), &'static str> {
 pub fn rk3576_reset_is_asserted(id: u64) -> Result<bool, &'static str> {
     with_cru_test(|cru| cru.reset_is_asserted(id).map_err(reset_error))
 }
+
+#[cfg(feature = "rk3576-test")]
+pub fn rk3576_pll_info(name: &str) -> Result<rockchip_soc::rk3576::PllInfo, &'static str> {
+    with_cru_test(|cru| cru.pll_info(name))
+}
