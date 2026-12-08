@@ -34,7 +34,11 @@ pub enum TimerMode {
 ///
 /// The BSP path (`timer-rockchip.c`) only reads `CURR_VALUE0`; the delta of
 /// two samples is `last - current` modulo 2^32. A wrap from 0 to
-/// `0xFFFF_FFFF` therefore adds one tick, which keeps the total monotonic.
+/// `0xFFFF_FFFF` therefore adds one tick.
+///
+/// Consecutive samples must be closer than one full 32-bit wrap for the total
+/// to match real elapsed ticks; a single 32-bit read cannot observe how many
+/// wraps happened while it was not sampled.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DownCounter {
     last: u32,
@@ -104,12 +108,18 @@ impl Rk3576Timer {
     }
 
     /// Samples the running counter and returns the monotonic tick total.
+    ///
+    /// The delta is exact only when the previous sample was taken less than
+    /// one wrap period ago (about 42.9 s at 100 MHz, 179 s at 24 MHz).
     pub fn read_monotonic(&mut self) -> u64 {
         let current = self.read_current();
         self.counter.sample(current)
     }
 
     /// Starts the free-running down-counter used as the monotonic time base.
+    ///
+    /// The monotonic total starts at zero but remains accurate only if it is
+    /// sampled more often than once per 32-bit wrap.
     pub fn start_free_run(&mut self) {
         self.write(LOAD_COUNT0, u32::MAX);
         self.write(LOAD_COUNT1, 0);

@@ -126,6 +126,7 @@ fn run_rockchip_test_command(data: &[u8]) {
         command if command.starts_with("sysreg read ") => run_sysreg_read(command),
         "timer info" => run_timer_info(),
         "timer read" => run_timer_read(),
+        command if command.starts_with("timer sample") => run_timer_sample(command),
         _ => String::from("ERR EINVAL unknown command\n"),
     };
     *ROCKCHIP_TEST_RESULT.lock() = response;
@@ -394,6 +395,80 @@ fn run_timer_read() -> alloc::string::String {
         Ok(ticks) => alloc::format!("OK timer_read ticks={ticks}\n"),
         Err(err) => String::from(err) + "\n",
     }
+}
+
+/// Samples the timer about once per millisecond and cross-checks the tick
+/// delta against the Arm Generic Timer reference.
+#[cfg(feature = "rk3576-test")]
+fn run_timer_sample(command: &str) -> alloc::string::String {
+    use alloc::string::String;
+
+    let count = match command.split_whitespace().nth(2) {
+        Some(value) => match value.parse::<u32>() {
+            Ok(count) if (2..=1024).contains(&count) => count,
+            _ => return String::from("ERR EINVAL timer command\n"),
+        },
+        None => 32,
+    };
+
+    let hz = match ax_driver::soc::rk3576_timer_info() {
+        Ok(info) => info.hz,
+        Err(err) => return String::from(err) + "\n",
+    };
+    let ref_hz = ax_cpu::timer::counter_frequency();
+    if hz == 0 || ref_hz == 0 {
+        return String::from("ERR EIO timer not found\n");
+    }
+    let period = (ref_hz / 1_000).max(1);
+
+    let ref_start = ax_cpu::timer::physical_counter();
+    let first = match ax_driver::soc::rk3576_timer_read() {
+        Ok(ticks) => ticks,
+        Err(err) => return String::from(err) + "\n",
+    };
+    let mut last = first;
+    let mut min_step = u64::MAX;
+    let mut max_step = 0_u64;
+    let mut wraps = 0_u32;
+    let mut mono = true;
+
+    for _ in 1..count {
+        let deadline = ax_cpu::timer::physical_counter().saturating_add(period);
+        while ax_cpu::timer::physical_counter() < deadline {
+            core::hint::spin_loop();
+        }
+        let current = match ax_driver::soc::rk3576_timer_read() {
+            Ok(ticks) => ticks,
+            Err(err) => return String::from(err) + "\n",
+        };
+        let step = current.wrapping_sub(last);
+        if step == 0 {
+            mono = false;
+        }
+        if step > hz {
+            wraps += 1;
+        }
+        min_step = min_step.min(step);
+        max_step = max_step.max(step);
+        last = current;
+    }
+    let ref_end = ax_cpu::timer::physical_counter();
+
+    let delta = last.wrapping_sub(first);
+    let ref_delta = ref_end.saturating_sub(ref_start);
+    let expected = (ref_delta as u128 * hz as u128 / ref_hz as u128) as u64;
+    let err_ppm = if expected == 0 {
+        0
+    } else {
+        ((delta as i128 - expected as i128) * 1_000_000 / expected as i128) as i64
+    };
+
+    alloc::format!(
+        "OK timer_sample samples={count} wraps={wraps} mono={} first={first} last={last} \
+         delta={delta} min_step={min_step} max_step={max_step} hz={hz} ref_hz={ref_hz} \
+         ref_delta={ref_delta} err_ppm={err_ppm}\n",
+        u8::from(mono)
+    )
 }
 
 /// Column order shared by the `net_queue` header and every record.
