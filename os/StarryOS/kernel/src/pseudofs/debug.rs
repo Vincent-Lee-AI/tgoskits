@@ -129,6 +129,10 @@ fn run_rockchip_test_command(data: &[u8]) {
         command if command.starts_with("timer sample") => run_timer_sample(command),
         command if command.starts_with("timer oneshot") => run_timer_oneshot(command),
         command if command.starts_with("timer irq-test") => run_timer_irq_test(command),
+        "gic info" => run_gic_info(),
+        command if command.starts_with("gic irq-count ") => run_gic_irq_count(command),
+        command if command.starts_with("gic affinity ") => run_gic_affinity(command),
+        command if command.starts_with("gic ipi-bench ") => run_gic_ipi_bench(command),
         _ => String::from("ERR EINVAL unknown command\n"),
     };
     *ROCKCHIP_TEST_RESULT.lock() = response;
@@ -539,6 +543,12 @@ fn run_timer_oneshot(command: &str) -> alloc::string::String {
 static TIMER_IRQ_COUNT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 #[cfg(feature = "rk3576-test")]
 static TIMER_IRQ_STAMP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Cumulative Timer SPI count and the CPU that last served it.
+#[cfg(feature = "rk3576-test")]
+static GIC_IRQ_TOTAL: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+#[cfg(feature = "rk3576-test")]
+static GIC_IRQ_LAST_CPU: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(u32::MAX);
 
 /// Registers GIC SPI 45, runs one user-defined event, and reports the
 /// interrupt count plus a quiet-window check.
@@ -570,8 +580,10 @@ fn run_timer_irq_test(command: &str) -> alloc::string::String {
     TIMER_IRQ_COUNT.store(0, Ordering::Relaxed);
     TIMER_IRQ_STAMP.store(0, Ordering::Relaxed);
 
-    let request = IrqRequest::new(|_ctx| {
+    let request = IrqRequest::new(|ctx| {
         TIMER_IRQ_COUNT.fetch_add(1, Ordering::Relaxed);
+        GIC_IRQ_TOTAL.fetch_add(1, Ordering::Relaxed);
+        GIC_IRQ_LAST_CPU.store(ctx.cpu.0 as u32, Ordering::Relaxed);
         TIMER_IRQ_STAMP.store(ax_cpu::timer::physical_counter(), Ordering::Relaxed);
         ax_driver::soc::rk3576_timer_ack_irq();
         IrqReturn::Handled
@@ -643,6 +655,212 @@ fn run_timer_irq_test(command: &str) -> alloc::string::String {
     alloc::format!(
         "OK timer_irq us={us} count={count} latency_us={latency_us} quiet={} mode={mode}\n",
         u8::from(quiet)
+    )
+}
+
+/// Read-only GIC metadata; `max_irq` is cached by the GIC probe, not read here.
+#[cfg(feature = "rk3576-test")]
+fn run_gic_info() -> alloc::string::String {
+    let (version, domain, max_irq) = match axplat_dyn::gic_info() {
+        Some(info) => info,
+        None => return alloc::string::String::from("ERR EIO gic\n"),
+    };
+    alloc::format!(
+        "OK gic_info version={} domain={} cpus={} max_irq={}\n",
+        version,
+        domain,
+        ax_runtime::hal::cpu_num(),
+        max_irq
+    )
+}
+
+#[cfg(feature = "rk3576-test")]
+fn format_last_cpu(last: u32) -> alloc::string::String {
+    if last == u32::MAX {
+        alloc::string::String::from("none")
+    } else {
+        alloc::format!("{last}")
+    }
+}
+
+/// Returns the cumulative Timer SPI count maintained by the test IRQ handler.
+#[cfg(feature = "rk3576-test")]
+fn run_gic_irq_count(command: &str) -> alloc::string::String {
+    use alloc::string::String;
+
+    let irq = match command.split_whitespace().nth(2) {
+        Some(value) => match value.parse::<u32>() {
+            Ok(irq) => irq,
+            _ => return String::from("ERR EINVAL gic irq\n"),
+        },
+        None => return String::from("ERR EINVAL gic command\n"),
+    };
+    let info = match ax_driver::soc::rk3576_timer_info() {
+        Ok(info) => info,
+        Err(err) => return String::from(err) + "\n",
+    };
+    if irq != info.irq {
+        return String::from("ERR EINVAL gic irq\n");
+    }
+    alloc::format!(
+        "OK gic_irq_count irq={irq} count={} last_cpu={}\n",
+        GIC_IRQ_TOTAL.load(core::sync::atomic::Ordering::Relaxed),
+        format_last_cpu(GIC_IRQ_LAST_CPU.load(core::sync::atomic::Ordering::Relaxed))
+    )
+}
+
+/// Reports the test bridge's own request affinity and the last observed CPU.
+/// The IRQ framework has no per-IRQ affinity read-back, so this never touches
+/// GICD/GICC.
+#[cfg(feature = "rk3576-test")]
+fn run_gic_affinity(command: &str) -> alloc::string::String {
+    use alloc::string::String;
+
+    let irq = match command.split_whitespace().nth(2) {
+        Some(value) => match value.parse::<u32>() {
+            Ok(irq) => irq,
+            _ => return String::from("ERR EINVAL gic irq\n"),
+        },
+        None => return String::from("ERR EINVAL gic command\n"),
+    };
+    let info = match ax_driver::soc::rk3576_timer_info() {
+        Ok(info) => info,
+        Err(err) => return String::from(err) + "\n",
+    };
+    if irq != info.irq {
+        return String::from("ERR EINVAL gic irq\n");
+    }
+    let last = GIC_IRQ_LAST_CPU.load(core::sync::atomic::Ordering::Relaxed);
+    if last == u32::MAX {
+        return String::from("ERR EAGAIN gic no irq\n");
+    }
+    alloc::format!(
+        "OK gic_affinity irq={irq} affinity=any last_cpu={}\n",
+        format_last_cpu(last)
+    )
+}
+
+/// Test-only SGI used for the IPI round trip; SGI 0 stays owned by the runtime.
+#[cfg(feature = "rk3576-test")]
+const GIC_IPI_BENCH_SGI: u32 = 15;
+
+#[cfg(feature = "rk3576-test")]
+static IPI_RTT_ORIGIN: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(usize::MAX);
+#[cfg(feature = "rk3576-test")]
+static IPI_RTT_TARGET: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(usize::MAX);
+#[cfg(feature = "rk3576-test")]
+static IPI_RTT_DONE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Runs a serialized SGI 15 ping-pong between the current CPU and `cpu`.
+#[cfg(feature = "rk3576-test")]
+fn run_gic_ipi_bench(command: &str) -> alloc::string::String {
+    use alloc::string::String;
+    use alloc::vec::Vec;
+    use ax_runtime::hal::irq::{
+        CpuId, CpuMask, HwIrq, IpiTarget, IrqDomainId, IrqId, IrqReturn, disable_irq, free_irq,
+        is_cpu_online, request_percpu_irq, send_ipi, synchronize_irq,
+    };
+    use core::sync::atomic::Ordering;
+
+    let mut args = command.split_whitespace();
+    let target = match args.nth(2).and_then(|value| value.parse::<usize>().ok()) {
+        Some(cpu) => cpu,
+        None => return String::from("ERR EINVAL gic cpu\n"),
+    };
+    let iters = match args.next().and_then(|value| value.parse::<usize>().ok()) {
+        Some(iters) if (1..=10_000).contains(&iters) => iters,
+        _ => return String::from("ERR EINVAL gic iters\n"),
+    };
+
+    let cpu_num = ax_runtime::hal::cpu_num();
+    if target >= cpu_num {
+        return String::from("ERR EINVAL gic cpu\n");
+    }
+    if !is_cpu_online(target) {
+        return String::from("ERR ENODEV gic cpu offline\n");
+    }
+    let origin = ax_runtime::hal::percpu::this_cpu_id();
+    if target == origin {
+        return String::from("ERR EINVAL gic same cpu\n");
+    }
+    let gic = match axplat_dyn::gic_info() {
+        Some(info) => info,
+        None => return String::from("ERR EIO gic\n"),
+    };
+    let ref_hz = ax_cpu::timer::counter_frequency();
+    if ref_hz == 0 {
+        return String::from("ERR EIO timer not found\n");
+    }
+
+    IPI_RTT_ORIGIN.store(origin, Ordering::Relaxed);
+    IPI_RTT_TARGET.store(target, Ordering::Relaxed);
+    IPI_RTT_DONE.store(0, Ordering::Relaxed);
+
+    let irq = IrqId::new(IrqDomainId(gic.1), HwIrq(GIC_IPI_BENCH_SGI));
+    let mut cpus = CpuMask::from_cpu(CpuId(origin));
+    cpus.insert(CpuId(target));
+    let handle = match request_percpu_irq(irq, cpus, |ctx| {
+        if ctx.cpu.0 == IPI_RTT_TARGET.load(Ordering::Relaxed) {
+            let origin = IPI_RTT_ORIGIN.load(Ordering::Relaxed);
+            let _ = send_ipi(ctx.irq, IpiTarget::Cpu(CpuId(origin)));
+        } else {
+            IPI_RTT_DONE.store(ax_cpu::timer::physical_counter(), Ordering::Relaxed);
+        }
+        IrqReturn::Handled
+    }) {
+        Ok(handle) => handle,
+        Err(_) => return String::from("ERR EIO gic ipi\n"),
+    };
+
+    let timeout_ticks = (ref_hz as u128 / 1_000).max(1) as u64;
+    let mut samples = Vec::with_capacity(iters);
+    let mut timeouts = 0usize;
+    for _ in 0..iters {
+        IPI_RTT_DONE.store(0, Ordering::Relaxed);
+        let start = ax_cpu::timer::physical_counter();
+        if send_ipi(irq, IpiTarget::Cpu(CpuId(target))).is_err() {
+            timeouts += 1;
+            break;
+        }
+        let mut done = 0;
+        while done == 0 {
+            done = IPI_RTT_DONE.load(Ordering::Relaxed);
+            if ax_cpu::timer::physical_counter().saturating_sub(start) >= timeout_ticks {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        if done == 0 {
+            timeouts += 1;
+            break;
+        }
+        samples.push(done.saturating_sub(start));
+    }
+
+    let _ = disable_irq(handle);
+    let _ = synchronize_irq(handle);
+    let _ = free_irq(handle);
+
+    if samples.is_empty() {
+        return alloc::format!("ERR ETIMEDOUT gic ipi timeouts={timeouts}\n");
+    }
+    samples.sort_unstable();
+    let len = samples.len();
+    let to_ns = |ticks: u64| -> u64 {
+        ((ticks as u128 * 1_000_000_000u128) / ref_hz as u128) as u64
+    };
+    let min = samples[0];
+    let p50 = samples[len / 2];
+    let p99 = samples[(len * 99 / 100).min(len - 1)];
+    let max = samples[len - 1];
+    alloc::format!(
+        "OK gic_ipi_bench cpu={target} iters={len} min_ns={} p50_ns={} p99_ns={} max_ns={} timeouts={timeouts}\n",
+        to_ns(min),
+        to_ns(p50),
+        to_ns(p99),
+        to_ns(max)
     )
 }
 
