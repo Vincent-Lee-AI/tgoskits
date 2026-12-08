@@ -19,7 +19,8 @@ pub(crate) mod cpufreq;
 mod cru;
 
 #[cfg(all(feature = "rockchip-soc", feature = "rk3576-test"))]
-pub use cru::rk3576_uart2_clock_hz;
+#[allow(unused_imports)]
+pub use cru::{rk3576_sysreg_read, rk3576_uart2_clock_hz};
 
 #[cfg(feature = "rockchip-pm")]
 mod pm;

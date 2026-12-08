@@ -55,4 +55,4 @@ impl RockchipPinCtrl {
 mod cv181x_clock;
 
 #[cfg(all(feature = "rockchip-soc", feature = "rk3576-test"))]
-pub use rockchip::rk3576_uart2_clock_hz;
+pub use rockchip::{rk3576_sysreg_read, rk3576_uart2_clock_hz};

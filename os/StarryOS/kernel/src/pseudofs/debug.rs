@@ -120,9 +120,41 @@ fn run_rockchip_test_command(data: &[u8]) {
             Some(hz) => alloc::format!("OK clk_get name=uart2 hz={hz}\n"),
             None => String::from("ERR EIO clk_get uart2\n"),
         },
+        command if command.starts_with("sysreg read ") => run_sysreg_read(command),
         _ => String::from("ERR EINVAL unknown command\n"),
     };
     *ROCKCHIP_TEST_RESULT.lock() = response;
+}
+
+#[cfg(feature = "rk3576-test")]
+fn run_sysreg_read(command: &str) -> alloc::string::String {
+    use alloc::string::String;
+
+    const OFFSETS: [usize; 4] = [0x0, 0x4, 0x8, 0x40];
+
+    let rest = command.strip_prefix("sysreg read ").unwrap_or("").trim();
+    let mut parts = rest.split_whitespace();
+    let region = parts.next().unwrap_or("");
+    let offset_text = parts.next().unwrap_or("");
+    if region != "pmu0-grf" {
+        return String::from("ERR EPERM region not whitelisted\n");
+    }
+    let offset = match usize::from_str_radix(offset_text.trim_start_matches("0x"), 16) {
+        Ok(offset) => offset,
+        Err(_) => return String::from("ERR EINVAL offset\n"),
+    };
+    if offset % 4 != 0 {
+        return String::from("ERR EINVAL unaligned offset\n");
+    }
+    if !OFFSETS.contains(&offset) {
+        return String::from("ERR EPERM offset not whitelisted\n");
+    }
+    match ax_driver::soc::rk3576_sysreg_read(offset) {
+        Ok(value) => {
+            alloc::format!("OK sysreg_read region=pmu0-grf offset={offset:#x} value={value:#x}\n")
+        }
+        Err(err) => alloc::format!("ERR {err}\n"),
+    }
 }
 
 /// Column order shared by the `net_queue` header and every record.

@@ -73,6 +73,9 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
         grf_base,
     )));
 
+    #[cfg(feature = "rk3576-test")]
+    plat_dev.register(Rk3576Sysreg::new("rk3576-sysreg", cru.clone()));
+
     plat_dev.register(rdif_reset::Reset::new(ResetDrv::new(
         "rk3576-cru-reset",
         cru.clone(),
@@ -81,3 +84,31 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
     info!("RK3576 CRU clock/reset registered successfully");
     Ok(())
 }
+
+/// Test-only provider exposing the CRU's bounded PMU0 GRF view.
+#[cfg(feature = "rk3576-test")]
+pub(crate) struct Rk3576Sysreg {
+    name: &'static str,
+    inner: alloc::sync::Arc<RawSpinLock<Cru>>,
+}
+
+#[cfg(feature = "rk3576-test")]
+impl Rk3576Sysreg {
+    pub(crate) fn new(name: &'static str, inner: alloc::sync::Arc<RawSpinLock<Cru>>) -> Self {
+        Self { name, inner }
+    }
+
+    pub(crate) fn read32(&self, offset: usize) -> Result<u32, rockchip_soc::SysconError> {
+        super::lock_cru(&self.inner).sysreg_read32(offset)
+    }
+}
+
+#[cfg(feature = "rk3576-test")]
+impl rdrive::DriverGeneric for Rk3576Sysreg {
+    fn name(&self) -> &str {
+        self.name
+    }
+}
+
+#[cfg(feature = "rk3576-test")]
+unsafe impl Send for Rk3576Sysreg {}

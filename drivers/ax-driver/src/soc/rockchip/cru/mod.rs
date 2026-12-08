@@ -155,3 +155,16 @@ pub fn rk3576_uart2_clock_hz() -> Option<u64> {
     }
     None
 }
+
+/// Reads a PMU0 GRF register through the test-only `Rk3576Sysreg` provider.
+#[cfg(feature = "rk3576-test")]
+pub fn rk3576_sysreg_read(offset: usize) -> Result<u32, &'static str> {
+    let device =
+        rdrive::get_one::<rk3576::Rk3576Sysreg>().ok_or("EIO sysreg provider not found")?;
+    let driver = device.lock().map_err(|_| "EIO sysreg lock failed")?;
+    driver.read32(offset).map_err(|err| match err {
+        rockchip_soc::SysconError::Unaligned => "EINVAL unaligned offset",
+        rockchip_soc::SysconError::OutOfBounds => "EPERM offset not whitelisted",
+        rockchip_soc::SysconError::Unsupported => "EIO sysreg unsupported",
+    })
+}
