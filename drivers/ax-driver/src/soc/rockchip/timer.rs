@@ -79,6 +79,8 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
     let base = base_reg.address as usize;
     let size = base_reg.size.unwrap_or(0x20) as usize;
     let mmio = iomap(base, size)?;
+    #[cfg(feature = "rk3576-test")]
+    let mmio_ptr = mmio.as_ptr() as usize;
 
     let mut timer = Rk3576Timer::new(mmio, hz);
     let revision = timer.revision();
@@ -99,7 +101,7 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
         revision,
     ));
     #[cfg(feature = "rk3576-test")]
-    TIMER_IRQ_BASE.store(base, Ordering::Relaxed);
+    TIMER_IRQ_BASE.store(mmio_ptr, Ordering::Relaxed);
     #[cfg(not(feature = "rk3576-test"))]
     drop(plat_dev);
 
