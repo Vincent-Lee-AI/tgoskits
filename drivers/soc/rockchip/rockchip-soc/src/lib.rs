@@ -31,6 +31,7 @@ pub use pinctrl::{
 };
 pub use rst::{ResetError, ResetResult, ResetRockchip, RstId};
 pub use syscon::{Syscon, SysconError};
+pub use variants::rk3576::timer::{DownCounter, Rk3576Timer, TimerError, TimerMode, TimerResult};
 pub use variants::*;
 
 pub type Mmio = NonNull<u8>;
