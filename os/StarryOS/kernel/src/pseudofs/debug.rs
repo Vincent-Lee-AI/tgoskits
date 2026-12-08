@@ -115,15 +115,102 @@ fn run_rockchip_test_command(data: &[u8]) {
     let command = core::str::from_utf8(data).unwrap_or("").trim();
     let response = match command {
         "version" => String::from("OK version api=1 soc=rk3576\n"),
-        "clk list" => String::from("names=uart2\n"),
-        "clk get uart2" => match ax_driver::soc::rk3576_uart2_clock_hz() {
-            Some(hz) => alloc::format!("OK clk_get name=uart2 hz={hz}\n"),
-            None => String::from("ERR EIO clk_get uart2\n"),
-        },
+        "clk list" => String::from("names=uart2,uart2-pclk,sdmmc0,sdmmc0-hclk\n"),
+        command if command.starts_with("clk get ") => run_clk_get(command),
+        command if command.starts_with("clk is-enabled ") => run_clk_is_enabled(command),
+        command if command.starts_with("reset state ") => run_reset_state(command),
         command if command.starts_with("sysreg read ") => run_sysreg_read(command),
         _ => String::from("ERR EINVAL unknown command\n"),
     };
     *ROCKCHIP_TEST_RESULT.lock() = response;
+}
+
+#[cfg(feature = "rk3576-test")]
+const CLK_UART2: usize = 147;
+#[cfg(feature = "rk3576-test")]
+const CLK_UART2_PCLK: usize = 136;
+#[cfg(feature = "rk3576-test")]
+const CLK_SDMMC0: usize = 303;
+#[cfg(feature = "rk3576-test")]
+const CLK_SDMMC0_HCLK: usize = 304;
+#[cfg(feature = "rk3576-test")]
+const RST_SDMMC0: u64 = 690;
+
+#[cfg(feature = "rk3576-test")]
+fn clock_id(name: &str) -> Option<usize> {
+    match name {
+        "uart2" => Some(CLK_UART2),
+        "uart2-pclk" => Some(CLK_UART2_PCLK),
+        "sdmmc0" => Some(CLK_SDMMC0),
+        "sdmmc0-hclk" => Some(CLK_SDMMC0_HCLK),
+        _ => None,
+    }
+}
+
+#[cfg(feature = "rk3576-test")]
+fn command_argument<'a>(command: &'a str, prefix: &str) -> &'a str {
+    command.strip_prefix(prefix).unwrap_or("").trim()
+}
+
+#[cfg(feature = "rk3576-test")]
+fn run_clk_get(command: &str) -> alloc::string::String {
+    use alloc::string::String;
+
+    let name = command_argument(command, "clk get ");
+    let Some(id) = clock_id(name) else {
+        return String::from("ERR EPERM clock not whitelisted\n");
+    };
+    match ax_driver::soc::rk3576_clk_get_rate(id) {
+        Ok(hz) => alloc::format!("OK clk_get name={name} hz={hz}\n"),
+        Err(err) => alloc::format!("ERR {err}\n"),
+    }
+}
+
+#[cfg(feature = "rk3576-test")]
+fn run_clk_is_enabled(command: &str) -> alloc::string::String {
+    use alloc::string::String;
+
+    let name = command_argument(command, "clk is-enabled ");
+    let Some(id) = clock_id(name) else {
+        return String::from("ERR EPERM clock not whitelisted\n");
+    };
+    match ax_driver::soc::rk3576_clk_is_enabled(id) {
+        Ok(enabled) => alloc::format!(
+            "OK clk_is_enabled name={name} enabled={}\n",
+            u8::from(enabled)
+        ),
+        Err(err) => alloc::format!("ERR {err}\n"),
+    }
+}
+
+#[cfg(feature = "rk3576-test")]
+fn run_reset_state(command: &str) -> alloc::string::String {
+    use alloc::string::String;
+
+    const DEFERRED_IDS: [u64; 5] = [536, 537, 538, 539, 540];
+
+    let text = command_argument(command, "reset state ");
+    let id = match text
+        .strip_prefix("0x")
+        .map_or_else(|| text.parse::<u64>(), |hex| u64::from_str_radix(hex, 16))
+    {
+        Ok(id) => id,
+        Err(_) => return String::from("ERR EINVAL reset id\n"),
+    };
+    if id != RST_SDMMC0 {
+        return if DEFERRED_IDS.contains(&id) {
+            String::from("ERR EPERM reset not whitelisted\n")
+        } else {
+            String::from("ERR EINVAL unsupported reset\n")
+        };
+    }
+    match ax_driver::soc::rk3576_reset_is_asserted(id) {
+        Ok(asserted) => alloc::format!(
+            "OK reset_state id={id} asserted={}\n",
+            u8::from(asserted)
+        ),
+        Err(err) => alloc::format!("ERR {err}\n"),
+    }
 }
 
 #[cfg(feature = "rk3576-test")]
