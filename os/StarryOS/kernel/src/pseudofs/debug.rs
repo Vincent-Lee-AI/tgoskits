@@ -124,6 +124,8 @@ fn run_rockchip_test_command(data: &[u8]) {
         command if command.starts_with("reset state ") => run_reset_state(command),
         command if command.starts_with("reset deassert ") => run_reset_deassert(command),
         command if command.starts_with("sysreg read ") => run_sysreg_read(command),
+        "timer info" => run_timer_info(),
+        "timer read" => run_timer_read(),
         _ => String::from("ERR EINVAL unknown command\n"),
     };
     *ROCKCHIP_TEST_RESULT.lock() = response;
@@ -368,6 +370,29 @@ fn run_sysreg_read(command: &str) -> alloc::string::String {
             alloc::format!("OK sysreg_read region=pmu0-grf offset={offset:#x} value={value:#x}\n")
         }
         Err(err) => alloc::format!("ERR {err}\n"),
+    }
+}
+
+#[cfg(feature = "rk3576-test")]
+fn run_timer_info() -> alloc::string::String {
+    use alloc::string::String;
+
+    match ax_driver::soc::rk3576_timer_info() {
+        Ok(info) => alloc::format!(
+            "OK timer_info base={:#x} hz={} src={} irq={} mode={} revision={:#010x}\n",
+            info.base, info.hz, info.source, info.irq, info.mode, info.revision
+        ),
+        Err(err) => String::from(err) + "\n",
+    }
+}
+
+#[cfg(feature = "rk3576-test")]
+fn run_timer_read() -> alloc::string::String {
+    use alloc::string::String;
+
+    match ax_driver::soc::rk3576_timer_read() {
+        Ok(ticks) => alloc::format!("OK timer_read ticks={ticks}\n"),
+        Err(err) => String::from(err) + "\n",
     }
 }
 

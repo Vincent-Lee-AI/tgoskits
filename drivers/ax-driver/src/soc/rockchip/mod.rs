@@ -18,6 +18,12 @@ pub(crate) mod cpufreq;
 #[cfg(feature = "rockchip-soc")]
 mod cru;
 
+#[cfg(feature = "rockchip-soc")]
+mod timer;
+
+#[cfg(all(feature = "rockchip-soc", feature = "rk3576-test"))]
+pub use timer::{Rk3576TimerInfo, rk3576_timer_info, rk3576_timer_read};
+
 #[cfg(all(feature = "rockchip-soc", feature = "rk3576-test"))]
 #[allow(unused_imports)]
 pub use cru::{
