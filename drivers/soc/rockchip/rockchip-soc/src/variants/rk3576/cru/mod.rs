@@ -1,5 +1,5 @@
 use crate::{
-    ClockError, ClockResult, Mmio, ResetRockchip, RstId,
+    ClockError, ClockResult, Mmio, ResetRockchip, RstId, Syscon, SysconError,
     clock::{ClkId, ClockOp, ResetOp},
 };
 
@@ -40,6 +40,9 @@ const UART2_PCLK_GATE: u32 = 1 << 11;
 const UART2_SCLK_GATE_INDEX: u32 = 14;
 const UART2_SCLK_GATE: u32 = 1 << 6;
 
+/// PMU0 GRF size from the Rock 4D DTB (`syscon@26024000`).
+const RK3576_PMU0_GRF_SIZE: usize = 0x1000;
+
 #[derive(Clone, Copy)]
 struct ClockParent {
     selector: u32,
@@ -71,16 +74,23 @@ struct RateConfig {
 #[derive(Clone)]
 pub struct Cru {
     base: usize,
+    sys_grf: Syscon,
     reset: ResetRockchip,
 }
 
 impl Cru {
-    pub fn new(base: Mmio, _sys_grf: Mmio) -> Self {
+    pub fn new(base: Mmio, sys_grf: Mmio) -> Self {
         let base = base.as_ptr() as usize;
         Self {
             base,
+            sys_grf: Syscon::new(sys_grf, RK3576_PMU0_GRF_SIZE),
             reset: ResetRockchip::new(base + SOFTRST_CON_OFFSET as usize, 524_408),
         }
+    }
+
+    /// Reads a PMU0 GRF register through the bounded [`Syscon`] view.
+    pub fn sysreg_read32(&self, offset: usize) -> Result<u32, SysconError> {
+        self.sys_grf.read32(offset)
     }
 
     fn gate(id: ClkId) -> Option<(u32, u32)> {

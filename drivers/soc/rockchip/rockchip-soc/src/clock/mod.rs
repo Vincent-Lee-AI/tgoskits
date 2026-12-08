@@ -131,6 +131,14 @@ impl Cru {
             SocType::Rk3588 => Cru::Rk3588(crate::variants::rk3588::cru::Cru::new(base, sys_grf)),
         }
     }
+
+    /// Reads a shared system register through the variant's GRF view.
+    pub fn sysreg_read32(&self, offset: usize) -> Result<u32, crate::SysconError> {
+        match self {
+            Self::Rk3576(cru) => cru.sysreg_read32(offset),
+            _ => Err(crate::SysconError::Unsupported),
+        }
+    }
 }
 
 impl ResetOp for Cru {
