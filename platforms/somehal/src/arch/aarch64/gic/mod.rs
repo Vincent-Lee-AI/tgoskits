@@ -8,7 +8,7 @@ mod trigger;
 mod v2;
 mod v3;
 
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum GicBackend {
@@ -18,9 +18,42 @@ enum GicBackend {
 }
 
 static GIC_BACKEND: AtomicU8 = AtomicU8::new(GicBackend::None as u8);
+/// Cached at probe time so the test bridge never reads GICD_TYPER itself.
+static GIC_MAX_IRQ: AtomicU32 = AtomicU32::new(0);
+
+/// Read-only controller metadata for the test bridge.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GicInfo {
+    pub version: u8,
+    pub domain: u16,
+    pub max_irq: u32,
+}
+
+pub fn info() -> Result<GicInfo, crate::irq::IrqError> {
+    let version = match backend() {
+        GicBackend::V2 => 2,
+        GicBackend::V3 => 3,
+        GicBackend::None => return Err(crate::irq::IrqError::Unsupported),
+    };
+    let domain = crate::irq::domain_by_kind_fast(crate::irq::IrqDomainKind::AArch64Gic)
+        .ok_or(crate::irq::IrqError::Unsupported)?;
+    let max_irq = GIC_MAX_IRQ.load(Ordering::Acquire);
+    if max_irq == 0 {
+        return Err(crate::irq::IrqError::Unsupported);
+    }
+    Ok(GicInfo {
+        version,
+        domain: domain.0,
+        max_irq,
+    })
+}
 
 fn set_backend(backend: GicBackend) {
     GIC_BACKEND.store(backend as u8, Ordering::Release);
+}
+
+fn set_max_irq(max_irq: u32) {
+    GIC_MAX_IRQ.store(max_irq, Ordering::Release);
 }
 
 fn backend() -> GicBackend {

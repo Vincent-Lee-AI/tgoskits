@@ -30,3 +30,11 @@ pub use somehal::{ExecutionSnapshot, HandoffError, PhysicalRange};
 pub fn ipi_irq() -> ax_plat::irq::IrqId {
     somehal::irq::ipi_irq()
 }
+
+/// Read-only GIC metadata for the RK3576 test bridge.
+#[cfg(target_arch = "aarch64")]
+pub fn gic_info() -> Option<(u8, u16, u32)> {
+    somehal::arch::gic::info()
+        .ok()
+        .map(|info| (info.version, info.domain, info.max_irq))
+}

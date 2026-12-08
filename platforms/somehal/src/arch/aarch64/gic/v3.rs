@@ -85,6 +85,7 @@ fn probe_gic(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
     let mut gic = unsafe { Gic::new(gicd.as_ptr().into(), gicr.as_ptr().into()) };
     gic.init();
     super::set_backend(super::GicBackend::V3);
+    super::set_max_irq(gic.max_intid());
 
     CPU_IF_INIT.init(gic.cpu_interface_init());
     init_cpu_interface_map();

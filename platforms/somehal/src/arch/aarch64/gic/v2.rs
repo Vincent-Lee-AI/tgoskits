@@ -78,6 +78,7 @@ fn probe_gic(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
     CPU_IF.init(cpu);
     TRAP.init(trap);
     super::set_backend(super::GicBackend::V2);
+    super::set_max_irq(gic.max_intid());
 
     let cpu_idx = crate::cpu::current_cpu_idx()
         .unwrap_or_else(|| panic!("current logical CPU index is not available for GICv2 init"));
