@@ -201,7 +201,16 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
 }
 
 fn apply_rockchip_sd_resources(info: &FdtInfo<'_>) -> Result<(), OnProbeError> {
+    let resets = info.reset_lines()?;
     enable_node_clocks(info, "SDMMC")?;
+    for reset in &resets {
+        reset.deassert()?;
+        info!(
+            "[{}] SDMMC reset {:?} deasserted",
+            info.node.name(),
+            reset.id()
+        );
+    }
     let Some(pinctrl) = rdrive::get_one::<PinctrlDevice>() else {
         warn!(
             "[{}] PinctrlDevice not found; SDMMC clocks are enabled but pinctrl and fixed \
