@@ -581,11 +581,13 @@ fn run_timer_irq_test(command: &str) -> alloc::string::String {
     TIMER_IRQ_STAMP.store(0, Ordering::Relaxed);
 
     let request = IrqRequest::new(|ctx| {
-        TIMER_IRQ_COUNT.fetch_add(1, Ordering::Relaxed);
+        TIMER_IRQ_STAMP.store(ax_cpu::timer::physical_counter(), Ordering::Relaxed);
         GIC_IRQ_TOTAL.fetch_add(1, Ordering::Relaxed);
         GIC_IRQ_LAST_CPU.store(ctx.cpu.0 as u32, Ordering::Relaxed);
-        TIMER_IRQ_STAMP.store(ax_cpu::timer::physical_counter(), Ordering::Relaxed);
         ax_driver::soc::rk3576_timer_ack_irq();
+        // Publish the count last: the wait loop keys off it and then reads
+        // TIMER_IRQ_STAMP, so the timestamp must be visible beforehand.
+        TIMER_IRQ_COUNT.fetch_add(1, Ordering::Release);
         IrqReturn::Handled
     })
     .auto_enable(AutoEnable::No);
@@ -614,7 +616,7 @@ fn run_timer_irq_test(command: &str) -> alloc::string::String {
     let timeout_ticks = (us.saturating_add(100_000) as u128 * ref_hz as u128 / 1_000_000) as u64;
     let mut count = 0;
     while count == 0 {
-        count = TIMER_IRQ_COUNT.load(Ordering::Relaxed);
+        count = TIMER_IRQ_COUNT.load(Ordering::Acquire);
         if ax_cpu::timer::physical_counter().saturating_sub(start) >= timeout_ticks {
             break;
         }
@@ -636,7 +638,7 @@ fn run_timer_irq_test(command: &str) -> alloc::string::String {
     while ax_cpu::timer::physical_counter() < quiet_deadline {
         core::hint::spin_loop();
     }
-    let quiet = TIMER_IRQ_COUNT.load(Ordering::Relaxed) == count;
+    let quiet = TIMER_IRQ_COUNT.load(Ordering::Acquire) == count;
 
     let _ = disable_irq(handle);
     let _ = synchronize_irq(handle);
