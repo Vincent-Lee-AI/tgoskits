@@ -34,6 +34,22 @@ const HCLK_SDMMC_GATE: u32 = 1 << 2;
 const PCLK_UART2: ClkId = ClkId::new(136);
 const SCLK_UART2: ClkId = ClkId::new(147);
 
+const PCLK_BUSTIMER0: ClkId = ClkId::new(173);
+const CLK_TIMER0_ROOT: ClkId = ClkId::new(175);
+const CLK_TIMER0: ClkId = ClkId::new(176);
+
+/// `CLKSEL_CON(71)` bit 14 selects `clk_timer0_root`:
+/// 0 = `clk_cpll_div10`, 1 = `xin24m` (BSP `clk-rk3576.c`).
+const TIMER0_CLKSEL_INDEX: u32 = 71;
+const TIMER0_MUX_SHIFT: u32 = 14;
+const TIMER0_MUX_MASK: u32 = 0x1 << TIMER0_MUX_SHIFT;
+const TIMER0_PARENT_CPLL_DIV10: u32 = 0;
+const TIMER0_PARENT_XIN24M: u32 = 1;
+const TIMER0_GATE_INDEX: u32 = 17;
+const PCLK_BUSTIMER0_GATE: u32 = 1 << 3;
+const CLK_TIMER0_ROOT_GATE: u32 = 1 << 5;
+const CLK_TIMER0_GATE: u32 = 1 << 6;
+
 const UART2_CLKSEL_INDEX: u32 = 61;
 const UART2_MUX_SHIFT: u32 = 8;
 const UART2_MUX_MASK: u32 = 0x7 << UART2_MUX_SHIFT;
@@ -104,6 +120,9 @@ impl Cru {
             HCLK_SDMMC0 => Some((SDMMC_GATE_INDEX, HCLK_SDMMC_GATE)),
             PCLK_UART2 => Some((UART2_PCLK_GATE_INDEX, UART2_PCLK_GATE)),
             SCLK_UART2 => Some((UART2_SCLK_GATE_INDEX, UART2_SCLK_GATE)),
+            PCLK_BUSTIMER0 => Some((TIMER0_GATE_INDEX, PCLK_BUSTIMER0_GATE)),
+            CLK_TIMER0_ROOT => Some((TIMER0_GATE_INDEX, CLK_TIMER0_ROOT_GATE)),
+            CLK_TIMER0 => Some((TIMER0_GATE_INDEX, CLK_TIMER0_GATE)),
             _ => None,
         }
     }
@@ -154,6 +173,15 @@ impl Cru {
                     }
                 };
                 Ok(parent_hz / u64::from(divider))
+            }
+            CLK_TIMER0_ROOT | CLK_TIMER0 => {
+                let value = self.read(clksel_con(TIMER0_CLKSEL_INDEX));
+                let selector = (value & TIMER0_MUX_MASK) >> TIMER0_MUX_SHIFT;
+                match selector {
+                    TIMER0_PARENT_CPLL_DIV10 => Ok(CPLL_HZ / 10),
+                    TIMER0_PARENT_XIN24M => Ok(OSC_HZ),
+                    _ => Err(ClockError::invalid_clock_source(id, selector)),
+                }
             }
             _ => Err(ClockError::unsupported(id)),
         }
@@ -543,5 +571,96 @@ mod tests {
             Err(ResetError::Unsupported)
         );
         assert_eq!(registers[reset_word], before);
+    }
+
+    #[test]
+    fn timer0_gates_share_register_with_distinct_bits() {
+        assert_eq!(
+            Cru::gate(PCLK_BUSTIMER0),
+            Some((TIMER0_GATE_INDEX, 1 << 3))
+        );
+        assert_eq!(
+            Cru::gate(CLK_TIMER0_ROOT),
+            Some((TIMER0_GATE_INDEX, 1 << 5))
+        );
+        assert_eq!(Cru::gate(CLK_TIMER0), Some((TIMER0_GATE_INDEX, 1 << 6)));
+
+        let mut registers = vec![0_u32; REGISTER_WORDS];
+        let gate_word = register_offset(clkgate_con(TIMER0_GATE_INDEX));
+        registers[gate_word] = PCLK_BUSTIMER0_GATE | CLK_TIMER0_ROOT_GATE | CLK_TIMER0_GATE;
+        let base = NonNull::new(registers.as_mut_ptr().cast()).unwrap();
+        let mut cru = Cru::new(base, base);
+
+        assert!(!cru.clk_is_enabled(PCLK_BUSTIMER0).unwrap());
+        assert!(!cru.clk_is_enabled(CLK_TIMER0_ROOT).unwrap());
+        assert!(!cru.clk_is_enabled(CLK_TIMER0).unwrap());
+
+        // Enabling writes the active-low clear bit through the write-mask half,
+        // so gates sharing the register are unaffected on hardware.
+        cru.clk_enable(PCLK_BUSTIMER0).unwrap();
+        assert_eq!(registers[gate_word], PCLK_BUSTIMER0_GATE << 16);
+        cru.clk_enable(CLK_TIMER0_ROOT).unwrap();
+        assert_eq!(registers[gate_word], CLK_TIMER0_ROOT_GATE << 16);
+        cru.clk_enable(CLK_TIMER0).unwrap();
+        assert_eq!(registers[gate_word], CLK_TIMER0_GATE << 16);
+
+        cru.clk_disable(PCLK_BUSTIMER0).unwrap();
+        assert_eq!(
+            registers[gate_word],
+            PCLK_BUSTIMER0_GATE | (PCLK_BUSTIMER0_GATE << 16)
+        );
+
+        // Decode each gate bit independently from a freshly initialized view:
+        // a set bit means the gate is closed (clock disabled).
+        let mut registers = vec![0_u32; REGISTER_WORDS];
+        registers[gate_word] = CLK_TIMER0_ROOT_GATE;
+        let base = NonNull::new(registers.as_mut_ptr().cast()).unwrap();
+        let cru = Cru::new(base, base);
+
+        assert!(cru.clk_is_enabled(PCLK_BUSTIMER0).unwrap());
+        assert!(!cru.clk_is_enabled(CLK_TIMER0_ROOT).unwrap());
+        assert!(cru.clk_is_enabled(CLK_TIMER0).unwrap());
+    }
+
+    #[test]
+    fn timer0_get_rate_decodes_source_selection() {
+        let mut registers = vec![0_u32; REGISTER_WORDS];
+        let base = NonNull::new(registers.as_mut_ptr().cast()).unwrap();
+        let cru = Cru::new(base, base);
+
+        assert_eq!(
+            cru.clk_get_rate(CLK_TIMER0).unwrap(),
+            CPLL_HZ / 10
+        );
+        assert_eq!(
+            cru.clk_get_rate(CLK_TIMER0_ROOT).unwrap(),
+            CPLL_HZ / 10
+        );
+
+        registers[register_offset(clksel_con(TIMER0_CLKSEL_INDEX))] =
+            TIMER0_PARENT_XIN24M << TIMER0_MUX_SHIFT;
+        assert_eq!(cru.clk_get_rate(CLK_TIMER0).unwrap(), OSC_HZ);
+        assert_eq!(cru.clk_get_rate(CLK_TIMER0_ROOT).unwrap(), OSC_HZ);
+    }
+
+    #[test]
+    fn timer0_clocks_are_read_only() {
+        let mut registers = vec![0_u32; REGISTER_WORDS];
+        let base = NonNull::new(registers.as_mut_ptr().cast()).unwrap();
+        let mut cru = Cru::new(base, base);
+        let before = registers[register_offset(clksel_con(TIMER0_CLKSEL_INDEX))];
+
+        assert!(matches!(
+            cru.clk_set_rate(CLK_TIMER0, OSC_HZ),
+            Err(ClockError::UnsupportedClock { .. })
+        ));
+        assert!(matches!(
+            cru.clk_set_rate(CLK_TIMER0_ROOT, OSC_HZ),
+            Err(ClockError::UnsupportedClock { .. })
+        ));
+        assert_eq!(
+            registers[register_offset(clksel_con(TIMER0_CLKSEL_INDEX))],
+            before
+        );
     }
 }
