@@ -1,6 +1,6 @@
 use alloc::vec::Vec;
 
-use crate::{Mmio, RstId, SocType};
+use crate::{Mmio, ResetError, ResetResult, RstId, SocType};
 
 mod error;
 pub mod pll;
@@ -137,6 +137,41 @@ impl Cru {
         match self {
             Self::Rk3576(cru) => cru.sysreg_read32(offset),
             _ => Err(crate::SysconError::Unsupported),
+        }
+    }
+
+    pub fn reset_assert_checked(&mut self, id: RstId) -> ResetResult<()> {
+        match self {
+            Self::Rk3576(cru) => cru.reset_assert_checked(id),
+            Self::Rk3568(cru) => {
+                cru.reset_assert(id);
+                Ok(())
+            }
+            Self::Rk3588(cru) => {
+                cru.reset_assert(id);
+                Ok(())
+            }
+        }
+    }
+
+    pub fn reset_deassert_checked(&mut self, id: RstId) -> ResetResult<()> {
+        match self {
+            Self::Rk3576(cru) => cru.reset_deassert_checked(id),
+            Self::Rk3568(cru) => {
+                cru.reset_deassert(id);
+                Ok(())
+            }
+            Self::Rk3588(cru) => {
+                cru.reset_deassert(id);
+                Ok(())
+            }
+        }
+    }
+
+    pub fn reset_is_asserted(&self, id: RstId) -> ResetResult<bool> {
+        match self {
+            Self::Rk3576(cru) => cru.reset_is_asserted(id),
+            _ => Err(ResetError::Unsupported),
         }
     }
 }

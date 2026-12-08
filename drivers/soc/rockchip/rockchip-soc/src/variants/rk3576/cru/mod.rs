@@ -1,5 +1,6 @@
 use crate::{
-    ClockError, ClockResult, Mmio, ResetRockchip, RstId, Syscon, SysconError,
+    ClockError, ClockResult, Mmio, ResetError, ResetResult, ResetRockchip, RstId, Syscon,
+    SysconError,
     clock::{ClkId, ClockOp, ResetOp},
 };
 
@@ -16,6 +17,10 @@ const SOFTRST_CON_OFFSET: u32 = 0x0a00;
 
 const CCLK_SRC_SDMMC0: ClkId = ClkId::new(303);
 const HCLK_SDMMC0: ClkId = ClkId::new(304);
+
+/// `SRST_H_SDMMC0` from `rockchip,rk3576-cru.h`; the only reset with a
+/// board-proven consumer in this phase.
+const RST_SDMMC0: RstId = RstId::new(690);
 
 const SDMMC_CLKSEL_INDEX: u32 = 105;
 const SDMMC_MUX_SHIFT: u32 = 13;
@@ -186,6 +191,33 @@ impl Cru {
             }
             _ => Err(ClockError::unsupported(id)),
         }
+    }
+
+    fn reset_supported(id: RstId) -> bool {
+        id == RST_SDMMC0
+    }
+
+    pub(crate) fn reset_assert_checked(&mut self, id: RstId) -> ResetResult<()> {
+        if !Self::reset_supported(id) {
+            return Err(ResetError::Unsupported);
+        }
+        self.reset.reset_assert(id);
+        Ok(())
+    }
+
+    pub(crate) fn reset_deassert_checked(&mut self, id: RstId) -> ResetResult<()> {
+        if !Self::reset_supported(id) {
+            return Err(ResetError::Unsupported);
+        }
+        self.reset.reset_deassert(id);
+        Ok(())
+    }
+
+    pub(crate) fn reset_is_asserted(&self, id: RstId) -> ResetResult<bool> {
+        if !Self::reset_supported(id) {
+            return Err(ResetError::Unsupported);
+        }
+        Ok(self.reset.reset_is_asserted(id))
     }
 
     fn reg(&self, offset: u32) -> *mut u32 {
@@ -364,5 +396,152 @@ mod tests {
             cru.clk_enable(ClkId::new(999)),
             Err(ClockError::UnsupportedClock { .. })
         ));
+    }
+
+    #[test]
+    fn sdmmc0_gate_masks_are_distinct_and_active_low() {
+        assert_eq!(
+            Cru::gate(CCLK_SRC_SDMMC0),
+            Some((SDMMC_GATE_INDEX, CCLK_SDMMC_GATE))
+        );
+        assert_eq!(
+            Cru::gate(HCLK_SDMMC0),
+            Some((SDMMC_GATE_INDEX, HCLK_SDMMC_GATE))
+        );
+        assert_ne!(CCLK_SDMMC_GATE, HCLK_SDMMC_GATE);
+
+        let mut registers = vec![0_u32; REGISTER_WORDS];
+        let base = NonNull::new(registers.as_mut_ptr().cast()).unwrap();
+        let cru = Cru::new(base, base);
+
+        registers[register_offset(clkgate_con(SDMMC_GATE_INDEX))] =
+            CCLK_SDMMC_GATE | HCLK_SDMMC_GATE;
+        assert!(!cru.clk_is_enabled(CCLK_SRC_SDMMC0).unwrap());
+        assert!(!cru.clk_is_enabled(HCLK_SDMMC0).unwrap());
+
+        registers[register_offset(clkgate_con(SDMMC_GATE_INDEX))] = CCLK_SDMMC_GATE;
+        assert!(!cru.clk_is_enabled(CCLK_SRC_SDMMC0).unwrap());
+        assert!(cru.clk_is_enabled(HCLK_SDMMC0).unwrap());
+
+        registers[register_offset(clkgate_con(SDMMC_GATE_INDEX))] = HCLK_SDMMC_GATE;
+        assert!(cru.clk_is_enabled(CCLK_SRC_SDMMC0).unwrap());
+        assert!(!cru.clk_is_enabled(HCLK_SDMMC0).unwrap());
+    }
+
+    #[test]
+    fn sdmmc0_enable_and_disable_only_assert_own_gate() {
+        let mut registers = vec![0_u32; REGISTER_WORDS];
+        let base = NonNull::new(registers.as_mut_ptr().cast()).unwrap();
+        let mut cru = Cru::new(base, base);
+
+        cru.clk_enable(CCLK_SRC_SDMMC0).unwrap();
+        assert!(cru.clk_is_enabled(CCLK_SRC_SDMMC0).unwrap());
+
+        cru.clk_disable(CCLK_SRC_SDMMC0).unwrap();
+        assert!(!cru.clk_is_enabled(CCLK_SRC_SDMMC0).unwrap());
+
+        cru.clk_enable(HCLK_SDMMC0).unwrap();
+        assert!(cru.clk_is_enabled(HCLK_SDMMC0).unwrap());
+
+        cru.clk_disable(HCLK_SDMMC0).unwrap();
+        assert!(!cru.clk_is_enabled(HCLK_SDMMC0).unwrap());
+    }
+
+    #[test]
+    fn sdmmc0_get_rate_decodes_selector_and_divider() {
+        let mut registers = vec![0_u32; REGISTER_WORDS];
+        let base = NonNull::new(registers.as_mut_ptr().cast()).unwrap();
+        let cru = Cru::new(base, base);
+
+        assert_eq!(cru.clk_get_rate(CCLK_SRC_SDMMC0).unwrap(), 1_188_000_000);
+
+        registers[register_offset(clksel_con(SDMMC_CLKSEL_INDEX))] = 2 << SDMMC_MUX_SHIFT;
+        assert_eq!(cru.clk_get_rate(CCLK_SRC_SDMMC0).unwrap(), OSC_HZ);
+
+        registers[register_offset(clksel_con(SDMMC_CLKSEL_INDEX))] =
+            2 << SDMMC_MUX_SHIFT | (8 - 1) << SDMMC_DIV_SHIFT;
+        assert_eq!(cru.clk_get_rate(CCLK_SRC_SDMMC0).unwrap(), OSC_HZ / 8);
+    }
+
+    #[test]
+    fn sdmmc0_set_rate_selects_nearest_supported_rate() {
+        let mut registers = vec![0_u32; REGISTER_WORDS];
+        let base = NonNull::new(registers.as_mut_ptr().cast()).unwrap();
+        let mut cru = Cru::new(base, base);
+
+        assert_eq!(
+            cru.clk_set_rate(CCLK_SRC_SDMMC0, 50_000_000).unwrap(),
+            50_000_000
+        );
+        assert_eq!(
+            registers[register_offset(clksel_con(SDMMC_CLKSEL_INDEX))],
+            (SDMMC_MUX_MASK | SDMMC_DIV_MASK) << 16
+                | (1 << SDMMC_MUX_SHIFT)
+                | (20 - 1) << SDMMC_DIV_SHIFT
+        );
+        assert_eq!(cru.clk_get_rate(CCLK_SRC_SDMMC0).unwrap(), 50_000_000);
+    }
+
+    #[test]
+    fn sdmmc0_unknown_clock_id_is_unsupported() {
+        let mut registers = vec![0_u32; REGISTER_WORDS];
+        let base = NonNull::new(registers.as_mut_ptr().cast()).unwrap();
+        let mut cru = Cru::new(base, base);
+
+        assert!(matches!(
+            cru.clk_get_rate(ClkId::new(305)),
+            Err(ClockError::UnsupportedClock { .. })
+        ));
+        assert!(matches!(
+            cru.clk_enable(ClkId::new(305)),
+            Err(ClockError::UnsupportedClock { .. })
+        ));
+    }
+
+    #[test]
+    fn sdmmc0_reset_is_whitelisted_and_state_is_readable() {
+        let mut registers = vec![0_u32; REGISTER_WORDS];
+        let base = NonNull::new(registers.as_mut_ptr().cast()).unwrap();
+        let mut cru = Cru::new(base, base);
+        let reset_word = register_offset(SOFTRST_CON_OFFSET + 43 * 4);
+
+        assert!(!cru.reset_is_asserted(RST_SDMMC0).unwrap());
+
+        cru.reset_deassert_checked(RST_SDMMC0).unwrap();
+        assert_eq!(registers[reset_word], 1 << (690 % 16) << 16);
+        assert!(!cru.reset_is_asserted(RST_SDMMC0).unwrap());
+
+        cru.reset_assert_checked(RST_SDMMC0).unwrap();
+        assert_eq!(
+            registers[reset_word],
+            (1 << (690 % 16)) | (1 << (690 % 16)) << 16
+        );
+        assert!(cru.reset_is_asserted(RST_SDMMC0).unwrap());
+
+        cru.reset_deassert_checked(RST_SDMMC0).unwrap();
+        assert!(!cru.reset_is_asserted(RST_SDMMC0).unwrap());
+    }
+
+    #[test]
+    fn sdmmc0_unknown_reset_does_not_touch_registers() {
+        let mut registers = vec![0_u32; REGISTER_WORDS];
+        let base = NonNull::new(registers.as_mut_ptr().cast()).unwrap();
+        let mut cru = Cru::new(base, base);
+        let reset_word = register_offset(SOFTRST_CON_OFFSET + 43 * 4);
+        let before = registers[reset_word];
+
+        assert_eq!(
+            cru.reset_assert_checked(RstId::new(691)),
+            Err(ResetError::Unsupported)
+        );
+        assert_eq!(
+            cru.reset_deassert_checked(RstId::new(691)),
+            Err(ResetError::Unsupported)
+        );
+        assert_eq!(
+            cru.reset_is_asserted(RstId::new(691)),
+            Err(ResetError::Unsupported)
+        );
+        assert_eq!(registers[reset_word], before);
     }
 }

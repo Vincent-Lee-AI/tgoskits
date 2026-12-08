@@ -3,7 +3,7 @@ use alloc::{sync::Arc, vec::Vec};
 use ax_sync::{RawSpinLock, RawSpinLockUnpinnedGuard};
 use rdrive::{DriverGeneric, KError};
 use rockchip_soc::{
-    ClkId, ClockAssignmentProtection, ClockMmioWriteProtection, ClockOp, Cru, ResetOp, RstId,
+    ClkId, ClockAssignmentProtection, ClockMmioWriteProtection, ClockOp, Cru, RstId,
 };
 
 mod rk3568;
@@ -94,13 +94,15 @@ impl rdif_clk::Interface for ClkDrv {
 
 impl rdif_reset::Interface for ResetDrv {
     fn assert(&mut self, id: rdif_reset::ResetId) -> Result<(), rdif_reset::ResetError> {
-        lock_cru(&self.inner).reset_assert(reset_id(id));
-        Ok(())
+        lock_cru(&self.inner)
+            .reset_assert_checked(reset_id(id))
+            .map_err(|_| rdif_reset::ResetError::Unsupported)
     }
 
     fn deassert(&mut self, id: rdif_reset::ResetId) -> Result<(), rdif_reset::ResetError> {
-        lock_cru(&self.inner).reset_deassert(reset_id(id));
-        Ok(())
+        lock_cru(&self.inner)
+            .reset_deassert_checked(reset_id(id))
+            .map_err(|_| rdif_reset::ResetError::Unsupported)
     }
 }
 

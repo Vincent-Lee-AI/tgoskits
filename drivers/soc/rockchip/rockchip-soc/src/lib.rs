@@ -29,7 +29,7 @@ pub use clock::{
 pub use pinctrl::{
     GpioDirection, Iomux, PinConfig, PinCtrl, PinCtrlOp, PinctrlResult, Pull, id::*,
 };
-pub use rst::{ResetRockchip, RstId};
+pub use rst::{ResetError, ResetResult, ResetRockchip, RstId};
 pub use syscon::{Syscon, SysconError};
 pub use variants::*;
 

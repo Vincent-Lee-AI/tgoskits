@@ -1,5 +1,12 @@
 use core::ops::RangeBounds;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResetError {
+    Unsupported,
+}
+
+pub type ResetResult<T> = core::result::Result<T, ResetError>;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RstId(u64);
 
@@ -89,6 +96,19 @@ impl ResetRockchip {
         unsafe {
             let reg = addr as *mut u32;
             core::ptr::write_volatile(reg, (1 << offset) << 16);
+        }
+    }
+
+    pub fn reset_is_asserted(&self, id: RstId) -> bool {
+        let bank = id.value() / 16;
+        let offset = id.value() % 16;
+        let addr = self.base + (bank as usize * 4);
+
+        // SAFETY: `base` is the CRU MMIO mapping; the reset bank is derived
+        // from the controller-provided ID and is aligned to a 32-bit word.
+        unsafe {
+            let reg = addr as *const u32;
+            core::ptr::read_volatile(reg) & (1 << offset) != 0
         }
     }
 }
