@@ -30,6 +30,7 @@ pub use pinctrl::{
     GpioDirection, Iomux, PinConfig, PinCtrl, PinCtrlOp, PinctrlResult, Pull, id::*,
 };
 pub use rst::{ResetRockchip, RstId};
+pub use syscon::{Syscon, SysconError};
 pub use variants::*;
 
 pub type Mmio = NonNull<u8>;
