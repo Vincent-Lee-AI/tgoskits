@@ -18,6 +18,9 @@ use log::info;
 use rdrive::{probe::OnProbeError, register::ProbeFdt};
 use rockchip_soc::{Cru, SocType};
 
+#[cfg(feature = "rk3576-test")]
+use rockchip_soc::{ClkId, ClockOp, ClockResult, ResetResult, RstId};
+
 use super::{ClkDrv, ResetDrv};
 use crate::{
     mmio::iomap,
@@ -76,6 +79,9 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
     #[cfg(feature = "rk3576-test")]
     plat_dev.register(Rk3576Sysreg::new("rk3576-sysreg", cru.clone()));
 
+    #[cfg(feature = "rk3576-test")]
+    plat_dev.register(Rk3576CruTest::new("rk3576-cru-test", cru.clone()));
+
     plat_dev.register(rdif_reset::Reset::new(ResetDrv::new(
         "rk3576-cru-reset",
         cru.clone(),
@@ -112,3 +118,56 @@ impl rdrive::DriverGeneric for Rk3576Sysreg {
 
 #[cfg(feature = "rk3576-test")]
 unsafe impl Send for Rk3576Sysreg {}
+
+/// Test-only provider exposing the CRU clock/reset operations that are not
+/// available through `rdif_clk` (disable/is_enabled).
+#[cfg(feature = "rk3576-test")]
+pub(crate) struct Rk3576CruTest {
+    name: &'static str,
+    inner: alloc::sync::Arc<RawSpinLock<Cru>>,
+}
+
+#[cfg(feature = "rk3576-test")]
+impl Rk3576CruTest {
+    pub(crate) fn new(name: &'static str, inner: alloc::sync::Arc<RawSpinLock<Cru>>) -> Self {
+        Self { name, inner }
+    }
+
+    pub(crate) fn clk_enable(&self, id: usize) -> ClockResult<()> {
+        super::lock_cru(&self.inner).clk_enable(ClkId::from(id))
+    }
+
+    pub(crate) fn clk_disable(&self, id: usize) -> ClockResult<()> {
+        super::lock_cru(&self.inner).clk_disable(ClkId::from(id))
+    }
+
+    pub(crate) fn clk_is_enabled(&self, id: usize) -> ClockResult<bool> {
+        super::lock_cru(&self.inner).clk_is_enabled(ClkId::from(id))
+    }
+
+    pub(crate) fn clk_get_rate(&self, id: usize) -> ClockResult<u64> {
+        super::lock_cru(&self.inner).clk_get_rate(ClkId::from(id))
+    }
+
+    pub(crate) fn clk_set_rate(&self, id: usize, hz: u64) -> ClockResult<u64> {
+        super::lock_cru(&self.inner).clk_set_rate(ClkId::from(id), hz)
+    }
+
+    pub(crate) fn reset_deassert(&self, id: u64) -> ResetResult<()> {
+        super::lock_cru(&self.inner).reset_deassert_checked(RstId::new(id))
+    }
+
+    pub(crate) fn reset_is_asserted(&self, id: u64) -> ResetResult<bool> {
+        super::lock_cru(&self.inner).reset_is_asserted(RstId::new(id))
+    }
+}
+
+#[cfg(feature = "rk3576-test")]
+impl rdrive::DriverGeneric for Rk3576CruTest {
+    fn name(&self) -> &str {
+        self.name
+    }
+}
+
+#[cfg(feature = "rk3576-test")]
+unsafe impl Send for Rk3576CruTest {}

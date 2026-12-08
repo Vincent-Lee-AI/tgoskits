@@ -170,3 +170,62 @@ pub fn rk3576_sysreg_read(offset: usize) -> Result<u32, &'static str> {
         rockchip_soc::SysconError::Unsupported => "EIO sysreg unsupported",
     })
 }
+
+#[cfg(feature = "rk3576-test")]
+fn clock_error(err: rockchip_soc::ClockError) -> &'static str {
+    match err {
+        rockchip_soc::ClockError::UnsupportedClock { .. } => "EINVAL unsupported clock",
+        rockchip_soc::ClockError::InvalidRate { .. } => "EINVAL rate not allowed",
+        _ => "EIO clock operation failed",
+    }
+}
+
+#[cfg(feature = "rk3576-test")]
+fn reset_error(_: rockchip_soc::ResetError) -> &'static str {
+    "EINVAL unsupported reset"
+}
+
+#[cfg(feature = "rk3576-test")]
+fn with_cru_test<T>(
+    f: impl FnOnce(&rk3576::Rk3576CruTest) -> Result<T, &'static str>,
+) -> Result<T, &'static str> {
+    let device = rdrive::get_one::<rk3576::Rk3576CruTest>()
+        .ok_or("EIO CRU test provider not found")?;
+    let driver = device.lock().map_err(|_| "EIO CRU test lock failed")?;
+    f(&driver)
+}
+
+#[cfg(feature = "rk3576-test")]
+pub fn rk3576_clk_enable(id: usize) -> Result<(), &'static str> {
+    with_cru_test(|cru| cru.clk_enable(id).map_err(clock_error))
+}
+
+#[cfg(feature = "rk3576-test")]
+pub fn rk3576_clk_disable(id: usize) -> Result<(), &'static str> {
+    with_cru_test(|cru| cru.clk_disable(id).map_err(clock_error))
+}
+
+#[cfg(feature = "rk3576-test")]
+pub fn rk3576_clk_is_enabled(id: usize) -> Result<bool, &'static str> {
+    with_cru_test(|cru| cru.clk_is_enabled(id).map_err(clock_error))
+}
+
+#[cfg(feature = "rk3576-test")]
+pub fn rk3576_clk_get_rate(id: usize) -> Result<u64, &'static str> {
+    with_cru_test(|cru| cru.clk_get_rate(id).map_err(clock_error))
+}
+
+#[cfg(feature = "rk3576-test")]
+pub fn rk3576_clk_set_rate(id: usize, hz: u64) -> Result<u64, &'static str> {
+    with_cru_test(|cru| cru.clk_set_rate(id, hz).map_err(clock_error))
+}
+
+#[cfg(feature = "rk3576-test")]
+pub fn rk3576_reset_deassert(id: u64) -> Result<(), &'static str> {
+    with_cru_test(|cru| cru.reset_deassert(id).map_err(reset_error))
+}
+
+#[cfg(feature = "rk3576-test")]
+pub fn rk3576_reset_is_asserted(id: u64) -> Result<bool, &'static str> {
+    with_cru_test(|cru| cru.reset_is_asserted(id).map_err(reset_error))
+}
