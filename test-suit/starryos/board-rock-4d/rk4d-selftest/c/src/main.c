@@ -11,8 +11,10 @@
  *   loopback_repeat  8 rounds of 16 bytes, flushing between rounds
  *   loopback_baud    9600/115200, plus 1500000 when termios supports it
  *   termios_readback CS8, no parity, 1 stop bit, speed readback
+ *   gic           GICv2 info, Timer SPI 45 count, read-only affinity, SGI 15 IPI
  *
  * Markers:
+ *   RK4D_GIC_OK / RK4D_GIC_IPI_OK / RK4D_GIC_SLICE_OK
  *   RK4D_SLICE_OK
  *   RK4D_SLICE_FAIL <case> <detail>
  */
@@ -569,6 +571,136 @@ static void check_timer(void)
     printf("RK4D_TIMER_SLICE_OK\n");
 }
 
+static void check_gic(void)
+{
+    char buffer[BRIDGE_BUFFER];
+    unsigned long long version = 0;
+    unsigned long long domain = 0;
+    unsigned long long cpus = 0;
+    unsigned long long max_irq = 0;
+    unsigned long long before = 0;
+    unsigned long long after = 0;
+    unsigned long long last_cpu = 0;
+    unsigned long long p50_ns = 0;
+    unsigned long long timeouts = 0;
+    unsigned long long bench_cpu = 0;
+    unsigned long long candidate;
+
+    if (bridge_command("gic info", buffer, sizeof(buffer)) < 0) {
+        fail("gic_info", "bridge failed: %s", strerror(errno));
+        return;
+    }
+    if (strncmp(buffer, "OK gic_info ", 12) != 0) {
+        fail("gic_info", "unexpected response: %s", buffer);
+        return;
+    }
+    if (bridge_field_ull(buffer, " version=", &version) != 0 || version != 2) {
+        fail("gic_info", "unexpected version: %s", buffer);
+        return;
+    }
+    if (bridge_field_ull(buffer, " domain=", &domain) != 0) {
+        fail("gic_info", "missing domain: %s", buffer);
+        return;
+    }
+    if (bridge_field_ull(buffer, " cpus=", &cpus) != 0 || cpus == 0) {
+        fail("gic_info", "invalid cpu count: %s", buffer);
+        return;
+    }
+    if (bridge_field_ull(buffer, " max_irq=", &max_irq) != 0 || max_irq <= 77) {
+        fail("gic_info", "invalid max_irq: %s", buffer);
+        return;
+    }
+    printf("RK4D_GIC_INFO_OK version=%llu domain=%llu cpus=%llu max_irq=%llu\n",
+           version, domain, cpus, max_irq);
+
+    if (bridge_command("gic irq-count 77", buffer, sizeof(buffer)) < 0) {
+        fail("gic_irq", "irq-count before failed: %s", strerror(errno));
+        return;
+    }
+    if (bridge_field_ull(buffer, " count=", &before) != 0) {
+        fail("gic_irq", "missing initial count: %s", buffer);
+        return;
+    }
+
+    if (bridge_command("timer irq-test 1000", buffer, sizeof(buffer)) < 0) {
+        fail("gic_irq", "timer irq-test failed: %s", strerror(errno));
+        return;
+    }
+    if (strncmp(buffer, "OK timer_irq ", 13) != 0) {
+        fail("gic_irq", "unexpected timer irq response: %s", buffer);
+        return;
+    }
+
+    if (bridge_command("gic irq-count 77", buffer, sizeof(buffer)) < 0) {
+        fail("gic_irq", "irq-count after failed: %s", strerror(errno));
+        return;
+    }
+    if (bridge_field_ull(buffer, " count=", &after) != 0 || after != before + 1) {
+        fail("gic_irq", "count did not increase by one (before=%llu): %s",
+             before, buffer);
+        return;
+    }
+    printf("RK4D_GIC_OK irq=77 total=%llu\n", after);
+    printf("RK4D_GIC_IRQ_OK irq=77 delta=1 total=%llu\n", after);
+
+    if (bridge_command("gic affinity 77", buffer, sizeof(buffer)) < 0) {
+        fail("gic_affinity", "bridge failed: %s", strerror(errno));
+        return;
+    }
+    if (strncmp(buffer, "OK gic_affinity ", 16) != 0 ||
+        strstr(buffer, " affinity=any") == NULL) {
+        fail("gic_affinity", "unexpected response: %s", buffer);
+        return;
+    }
+    if (bridge_field_ull(buffer, " last_cpu=", &last_cpu) != 0 || last_cpu >= cpus) {
+        fail("gic_affinity", "invalid last_cpu: %s", buffer);
+        return;
+    }
+    printf("RK4D_GIC_AFFINITY_OK irq=77 affinity=any last_cpu=%llu\n", last_cpu);
+
+    if (cpus < 2) {
+        printf("RK4D_GIC_IPI_SKIPPED cpus=%llu reason=single-core\n", cpus);
+        return;
+    }
+
+    for (candidate = 1; candidate < cpus; candidate++) {
+        char command[64];
+
+        snprintf(command, sizeof(command), "gic ipi-bench %llu 1000", candidate);
+        if (bridge_command(command, buffer, sizeof(buffer)) < 0) {
+            fail("gic_ipi", "cpu=%llu bridge failed: %s", candidate, strerror(errno));
+            return;
+        }
+        if (strncmp(buffer, "OK gic_ipi_bench ", 17) == 0) {
+            bench_cpu = candidate;
+            break;
+        }
+        if (strstr(buffer, "ERR EINVAL gic same cpu") != NULL) {
+            continue;
+        }
+        fail("gic_ipi", "cpu=%llu unexpected response: %s", candidate, buffer);
+        return;
+    }
+    if (bench_cpu == 0) {
+        fail("gic_ipi", "no usable target cpu");
+        return;
+    }
+    if (bridge_field_ull(buffer, " p50_ns=", &p50_ns) != 0) {
+        fail("gic_ipi", "missing p50: %s", buffer);
+        return;
+    }
+    if (bridge_field_ull(buffer, " timeouts=", &timeouts) != 0 || timeouts != 0) {
+        fail("gic_ipi", "timeouts observed: %s", buffer);
+        return;
+    }
+    if (p50_ns >= 5000) {
+        fail("gic_ipi", "p50_ns=%llu exceeds 5000", p50_ns);
+        return;
+    }
+    printf("RK4D_GIC_IPI_OK cpu=%llu iters=1000 p50_ns=%llu\n", bench_cpu, p50_ns);
+    printf("RK4D_GIC_SLICE_OK\n");
+}
+
 static int check_sysreg_whitelist(unsigned long *value_0x40)
 {
     static const unsigned long offsets[] = {0x0, 0x4, 0x8, 0x40};
@@ -1014,6 +1146,7 @@ int main(int argc, char **argv)
     check_clk(expect_hz);
     check_cru();
     check_timer();
+    check_gic();
     check_sysreg();
     check_uart_loopback();
 
