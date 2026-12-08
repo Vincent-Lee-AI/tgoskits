@@ -18,7 +18,7 @@ use log::info;
 use rdrive::{probe::OnProbeError, register::ProbeFdt};
 use rockchip_soc::Rk3576Timer;
 #[cfg(feature = "rk3576-test")]
-use rockchip_soc::TimerMode;
+use rockchip_soc::{TimerError, TimerMode};
 
 use crate::mmio::iomap;
 
@@ -214,6 +214,33 @@ impl Rk3576TimerTest {
     fn read(&self) -> u64 {
         self.lock().read_monotonic()
     }
+
+    /// Programs a user-defined down-count event and returns its tick delta.
+    fn oneshot(&self, us: u64) -> Result<u32, &'static str> {
+        let delta = Rk3576Timer::ticks_for_us(us, self.hz).map_err(timer_error)?;
+        self.lock().program_oneshot(delta).map_err(timer_error)?;
+        Ok(delta)
+    }
+
+    fn pending(&self) -> bool {
+        self.lock().pending()
+    }
+
+    fn clear_pending(&self) {
+        self.lock().clear_pending();
+    }
+
+    fn stop(&self) {
+        self.lock().stop();
+    }
+
+    fn restore(&self) {
+        self.lock().restore_free_run();
+    }
+
+    fn mode(&self) -> &'static str {
+        timer_mode_name(self.lock().mode())
+    }
 }
 
 #[cfg(feature = "rk3576-test")]
@@ -245,6 +272,13 @@ fn timer_mode_name(mode: TimerMode) -> &'static str {
 }
 
 #[cfg(feature = "rk3576-test")]
+fn timer_error(error: TimerError) -> &'static str {
+    match error {
+        TimerError::InvalidDelta => "EINVAL timer range",
+    }
+}
+
+#[cfg(feature = "rk3576-test")]
 fn with_timer_test<T>(
     f: impl FnOnce(&Rk3576TimerTest) -> Result<T, &'static str>,
 ) -> Result<T, &'static str> {
@@ -262,4 +296,43 @@ pub fn rk3576_timer_info() -> Result<Rk3576TimerInfo, &'static str> {
 #[cfg(feature = "rk3576-test")]
 pub fn rk3576_timer_read() -> Result<u64, &'static str> {
     with_timer_test(|timer| Ok(timer.read()))
+}
+
+#[cfg(feature = "rk3576-test")]
+pub fn rk3576_timer_oneshot(us: u64) -> Result<u32, &'static str> {
+    with_timer_test(|timer| timer.oneshot(us))
+}
+
+#[cfg(feature = "rk3576-test")]
+pub fn rk3576_timer_pending() -> Result<bool, &'static str> {
+    with_timer_test(|timer| Ok(timer.pending()))
+}
+
+#[cfg(feature = "rk3576-test")]
+pub fn rk3576_timer_clear_pending() -> Result<(), &'static str> {
+    with_timer_test(|timer| {
+        timer.clear_pending();
+        Ok(())
+    })
+}
+
+#[cfg(feature = "rk3576-test")]
+pub fn rk3576_timer_stop() -> Result<(), &'static str> {
+    with_timer_test(|timer| {
+        timer.stop();
+        Ok(())
+    })
+}
+
+#[cfg(feature = "rk3576-test")]
+pub fn rk3576_timer_restore() -> Result<(), &'static str> {
+    with_timer_test(|timer| {
+        timer.restore();
+        Ok(())
+    })
+}
+
+#[cfg(feature = "rk3576-test")]
+pub fn rk3576_timer_mode() -> Result<&'static str, &'static str> {
+    with_timer_test(|timer| Ok(timer.mode()))
 }

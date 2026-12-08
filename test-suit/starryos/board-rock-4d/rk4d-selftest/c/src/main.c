@@ -466,6 +466,60 @@ static void check_timer(void)
     }
     printf("RK4D_TIMER_MONO_OK samples=%llu wraps=%llu\n", samples, wraps);
     printf("RK4D_TIMER_FREQ_OK hz=%llu err_ppm=%lld\n", sample_hz, err_ppm);
+
+    {
+        unsigned long long pending = 0;
+        unsigned long long elapsed_us = 0;
+        unsigned long long max_us = 0;
+        int round;
+
+        for (round = 0; round < 3; round++) {
+            if (bridge_command("timer oneshot 1000", buffer, sizeof(buffer)) < 0) {
+                fail("timer_oneshot", "round=%d bridge failed: %s", round, strerror(errno));
+                return;
+            }
+            if (strncmp(buffer, "OK timer_oneshot ", 17) != 0) {
+                fail("timer_oneshot", "round=%d unexpected response: %s", round, buffer);
+                return;
+            }
+            if (bridge_field_ull(buffer, " pending=", &pending) != 0 || pending != 1) {
+                fail("timer_oneshot", "round=%d pending not set: %s", round, buffer);
+                return;
+            }
+            if (bridge_field_ull(buffer, " elapsed_us=", &elapsed_us) != 0) {
+                fail("timer_oneshot", "round=%d missing elapsed: %s", round, buffer);
+                return;
+            }
+            if (elapsed_us < 500 || elapsed_us > 5000) {
+                fail("timer_oneshot", "round=%d elapsed_us=%llu outside 500..5000",
+                     round, elapsed_us);
+                return;
+            }
+            if (elapsed_us > max_us) {
+                max_us = elapsed_us;
+            }
+        }
+        printf("RK4D_TIMER_ONESHOT_OK us=1000 pending=1 rounds=3 max_elapsed_us=%llu\n",
+               max_us);
+
+        if (bridge_command("timer info", buffer, sizeof(buffer)) < 0 ||
+            bridge_field_text(buffer, " mode=", mode, sizeof(mode)) != 0 ||
+            strcmp(mode, "free-run") != 0) {
+            fail("timer_restore", "mode is not free-run: %s", buffer);
+            return;
+        }
+        {
+            unsigned long long ticks = 0;
+
+            if (bridge_command("timer read", buffer, sizeof(buffer)) < 0 ||
+                bridge_field_ull(buffer, " ticks=", &ticks) != 0) {
+                fail("timer_restore", "timer read failed: %s", buffer);
+                return;
+            }
+        }
+        printf("RK4D_TIMER_RESTORE_OK mode=free-run mono=1\n");
+    }
+
     printf("RK4D_TIMER_SLICE_OK\n");
 }
 

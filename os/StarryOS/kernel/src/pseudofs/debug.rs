@@ -127,6 +127,7 @@ fn run_rockchip_test_command(data: &[u8]) {
         "timer info" => run_timer_info(),
         "timer read" => run_timer_read(),
         command if command.starts_with("timer sample") => run_timer_sample(command),
+        command if command.starts_with("timer oneshot") => run_timer_oneshot(command),
         _ => String::from("ERR EINVAL unknown command\n"),
     };
     *ROCKCHIP_TEST_RESULT.lock() = response;
@@ -468,6 +469,67 @@ fn run_timer_sample(command: &str) -> alloc::string::String {
          delta={delta} min_step={min_step} max_step={max_step} hz={hz} ref_hz={ref_hz} \
          ref_delta={ref_delta} err_ppm={err_ppm}\n",
         u8::from(mono)
+    )
+}
+
+/// Programs a single user-defined down-count event, polls `INT_STATUS`, and
+/// restores free-running mode. No GIC interrupt is registered.
+#[cfg(feature = "rk3576-test")]
+fn run_timer_oneshot(command: &str) -> alloc::string::String {
+    use alloc::string::String;
+
+    let us = match command.split_whitespace().nth(2) {
+        Some(value) => match value.parse::<u64>() {
+            Ok(us) if (100..=1_000_000).contains(&us) => us,
+            _ => return String::from("ERR EINVAL timer range\n"),
+        },
+        None => return String::from("ERR EINVAL timer command\n"),
+    };
+
+    let ticks = match ax_driver::soc::rk3576_timer_oneshot(us) {
+        Ok(ticks) => ticks,
+        Err(err) => return String::from(err) + "\n",
+    };
+
+    let ref_hz = ax_cpu::timer::counter_frequency();
+    if ref_hz == 0 {
+        return String::from("ERR EIO timer not found\n");
+    }
+    let start = ax_cpu::timer::physical_counter();
+    let timeout_ticks = (us.saturating_add(100_000) as u128 * ref_hz as u128 / 1_000_000) as u64;
+    let poll_ticks = (ref_hz / 100_000).max(1);
+    let mut next_poll = start.saturating_add(poll_ticks);
+
+    let elapsed_ticks = loop {
+        if matches!(ax_driver::soc::rk3576_timer_pending(), Ok(true)) {
+            break ax_cpu::timer::physical_counter().saturating_sub(start);
+        }
+        let now = ax_cpu::timer::physical_counter();
+        if now.saturating_sub(start) >= timeout_ticks {
+            let _ = ax_driver::soc::rk3576_timer_clear_pending();
+            let _ = ax_driver::soc::rk3576_timer_stop();
+            let _ = ax_driver::soc::rk3576_timer_restore();
+            return String::from("ERR ETIMEDOUT timer irq\n");
+        }
+        while ax_cpu::timer::physical_counter() < next_poll {
+            core::hint::spin_loop();
+        }
+        next_poll = next_poll.saturating_add(poll_ticks);
+    };
+
+    let elapsed_us = (elapsed_ticks as u128 * 1_000_000 / ref_hz as u128) as u64;
+    let _ = ax_driver::soc::rk3576_timer_clear_pending();
+    let _ = ax_driver::soc::rk3576_timer_stop();
+    if let Err(err) = ax_driver::soc::rk3576_timer_restore() {
+        return String::from(err) + "\n";
+    }
+    let mode = match ax_driver::soc::rk3576_timer_mode() {
+        Ok(mode) => mode,
+        Err(err) => return String::from(err) + "\n",
+    };
+
+    alloc::format!(
+        "OK timer_oneshot us={us} ticks={ticks} pending=1 elapsed_us={elapsed_us} mode={mode}\n"
     )
 }
 
