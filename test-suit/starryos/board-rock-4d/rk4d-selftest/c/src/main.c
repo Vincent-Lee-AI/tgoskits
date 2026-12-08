@@ -12,9 +12,11 @@
  *   loopback_baud    9600/115200, plus 1500000 when termios supports it
  *   termios_readback CS8, no parity, 1 stop bit, speed readback
  *   gic           GICv2 info, Timer SPI 45 count, read-only affinity, SGI 15 IPI
+ *   pll           read-only PLL rate/mode/lock decode for all seven RK3576 PLLs
  *
  * Markers:
  *   RK4D_GIC_OK / RK4D_GIC_IPI_OK / RK4D_GIC_SLICE_OK
+ *   RK4D_PLL_INFO_OK / RK4D_PLL_GET_OK / RK4D_PLL_LOCK_OK / RK4D_PLL_SLICE_OK
  *   RK4D_SLICE_OK
  *   RK4D_SLICE_FAIL <case> <detail>
  */
@@ -701,6 +703,106 @@ static void check_gic(void)
     printf("RK4D_GIC_SLICE_OK\n");
 }
 
+struct pll_expect {
+    const char *name;
+    unsigned long long hz;
+};
+
+static int rate_matches(unsigned long long actual, unsigned long long expect)
+{
+    unsigned long long difference = actual > expect ? actual - expect : expect - actual;
+
+    return difference * 1000ULL <= expect;
+}
+
+static int pll_lock_required(const char *name)
+{
+    return strcmp(name, "cpll") == 0 || strcmp(name, "gpll") == 0 ||
+           strcmp(name, "aupll") == 0;
+}
+
+static void check_pll(void)
+{
+    static const struct pll_expect expected[] = {
+        {"bpll", 816000000ULL},  {"lpll", 816000000ULL},
+        {"vpll", 594000000ULL},  {"aupll", 786432000ULL},
+        {"cpll", 1000000000ULL}, {"gpll", 1188000000ULL},
+        {"ppll", 1300000000ULL},
+    };
+    char summary[BRIDGE_BUFFER] = {0};
+    char buffer[BRIDGE_BUFFER];
+    size_t index;
+
+    if (expect_bridge("pll_list", "pll list",
+                      "OK pll_list names=bpll,lpll,vpll,aupll,cpll,gpll,ppll",
+                      "pll list") != 0) {
+        return;
+    }
+
+    for (index = 0; index < sizeof(expected) / sizeof(expected[0]); index++) {
+        char command[64];
+        char mode[16];
+        unsigned long long hz = 0;
+        unsigned long long locked = 0;
+        unsigned long long pwrdn = 0;
+        unsigned long long m = 0;
+        unsigned long long p = 0;
+        unsigned long long s = 0;
+        unsigned long long k = 0;
+        size_t used;
+
+        snprintf(command, sizeof(command), "pll get %s", expected[index].name);
+        if (bridge_command(command, buffer, sizeof(buffer)) < 0) {
+            fail("pll_get", "%s bridge failed: %s", expected[index].name,
+                 strerror(errno));
+            return;
+        }
+        if (strncmp(buffer, "OK pll_get ", 11) != 0) {
+            fail("pll_get", "%s unexpected response: %s", expected[index].name,
+                 buffer);
+            return;
+        }
+        if (bridge_field_ull(buffer, " hz=", &hz) != 0 ||
+            !rate_matches(hz, expected[index].hz)) {
+            fail("pll_get", "%s expected %llu Hz: %s", expected[index].name,
+                 expected[index].hz, buffer);
+            return;
+        }
+        if (bridge_field_text(buffer, " mode=", mode, sizeof(mode)) != 0 ||
+            strcmp(mode, "normal") != 0) {
+            fail("pll_get", "%s unexpected mode: %s", expected[index].name,
+                 buffer);
+            return;
+        }
+        if (bridge_field_ull(buffer, " locked=", &locked) != 0 ||
+            bridge_field_ull(buffer, " pwrdn=", &pwrdn) != 0 ||
+            bridge_field_ull(buffer, " m=", &m) != 0 ||
+            bridge_field_ull(buffer, " p=", &p) != 0 ||
+            bridge_field_ull(buffer, " s=", &s) != 0 ||
+            bridge_field_ull(buffer, " k=", &k) != 0) {
+            fail("pll_get", "%s missing fields: %s", expected[index].name,
+                 buffer);
+            return;
+        }
+        if (pll_lock_required(expected[index].name) &&
+            (locked != 1 || pwrdn != 0)) {
+            fail("pll_lock", "%s locked=%llu pwrdn=%llu", expected[index].name,
+                 locked, pwrdn);
+            return;
+        }
+
+        used = strlen(summary);
+        snprintf(summary + used, sizeof(summary) - used, "%s%s=%llu",
+                 index == 0 ? "" : " ", expected[index].name, hz);
+    }
+
+    printf("RK4D_PLL_INFO_OK count=%zu\n",
+           sizeof(expected) / sizeof(expected[0]));
+    printf("RK4D_PLL_GET_OK %s\n", summary);
+    printf("RK4D_PLL_LOCK_OK cpll=1 gpll=1 aupll=1\n");
+    printf("RK4D_PLL_SLICE_OK\n");
+}
+
 static int check_sysreg_whitelist(unsigned long *value_0x40)
 {
     static const unsigned long offsets[] = {0x0, 0x4, 0x8, 0x40};
@@ -1147,6 +1249,7 @@ int main(int argc, char **argv)
     check_cru();
     check_timer();
     check_gic();
+    check_pll();
     check_sysreg();
     check_uart_loopback();
 
