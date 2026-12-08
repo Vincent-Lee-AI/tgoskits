@@ -11,6 +11,8 @@ pub enum RockchipPllType {
     Rk3399,
     /// RV1108 类型 PLL
     Rv1108,
+    /// RK3576 类型 PLL
+    Rk3576,
     /// RK3588 类型 PLL
     #[default]
     Rk3588,

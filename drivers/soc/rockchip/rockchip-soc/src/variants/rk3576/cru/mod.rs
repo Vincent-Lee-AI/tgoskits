@@ -5,6 +5,9 @@ use crate::{
 };
 
 mod assignment;
+mod pll;
+
+pub use pll::{PllId, PllInfo};
 
 const OSC_HZ: u64 = 24_000_000;
 const CPLL_HZ: u64 = 1_000_000_000;
@@ -145,6 +148,9 @@ impl Cru {
     }
 
     fn clk_get_rate(&self, id: ClkId) -> ClockResult<u64> {
+        if let Some(pll) = PllId::from_clk_id(id) {
+            return self.pll_get_rate(pll);
+        }
         match id {
             CCLK_SRC_SDMMC0 => {
                 let value = self.read(clksel_con(SDMMC_CLKSEL_INDEX));

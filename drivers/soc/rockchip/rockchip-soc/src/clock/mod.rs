@@ -140,6 +140,17 @@ impl Cru {
         }
     }
 
+    /// Reads and decodes one RK3576 PLL without writing any register.
+    pub fn pll_info(
+        &self,
+        id: crate::variants::rk3576::PllId,
+    ) -> ClockResult<crate::variants::rk3576::PllInfo> {
+        match self {
+            Self::Rk3576(cru) => cru.pll_info(id),
+            _ => Err(ClockError::unsupported(id.clk_id())),
+        }
+    }
+
     pub fn reset_assert_checked(&mut self, id: RstId) -> ResetResult<()> {
         match self {
             Self::Rk3576(cru) => cru.reset_assert_checked(id),
