@@ -13,10 +13,12 @@
  *   termios_readback CS8, no parity, 1 stop bit, speed readback
  *   gic           GICv2 info, Timer SPI 45 count, read-only affinity, SGI 15 IPI
  *   pll           read-only PLL rate/mode/lock decode for all seven RK3576 PLLs
+ *   pmu           read-only status of all nineteen RK3576 power domains
  *
  * Markers:
  *   RK4D_GIC_OK / RK4D_GIC_IPI_OK / RK4D_GIC_SLICE_OK
  *   RK4D_PLL_INFO_OK / RK4D_PLL_GET_OK / RK4D_PLL_LOCK_OK / RK4D_PLL_SLICE_OK
+ *   RK4D_PMU_LIST_OK / RK4D_PMU_STATUS_OK / RK4D_PMU_REJECT_OK / RK4D_PMU_OK
  *   RK4D_SLICE_OK
  *   RK4D_SLICE_FAIL <case> <detail>
  */
@@ -803,6 +805,115 @@ static void check_pll(void)
     printf("RK4D_PLL_SLICE_OK\n");
 }
 
+static const char *const pmu_domains[] = {
+    "npu",    "nputop", "npu0",   "npu1",  "gpu",
+    "nvm",    "sdgmac", "usb",    "php",   "subphp",
+    "audio",  "vepu0",  "vepu1",  "vpu",   "vdec",
+    "vi",     "vo0",    "vo1",    "vop",
+};
+#define PMU_DOMAIN_COUNT (sizeof(pmu_domains) / sizeof(pmu_domains[0]))
+
+/* Returns 0 on "OK pmu_status name=<name> powered=<0|1>" and stores the
+ * value; on failure fills response with the reason or raw reply. */
+static int pmu_read_status(const char *name, int *powered,
+                           char *response, size_t capacity)
+{
+    char command[64];
+    char prefix[96];
+    int length;
+
+    length = snprintf(command, sizeof(command), "pmu status %s", name);
+    if (length < 0 || (size_t)length >= sizeof(command)) {
+        snprintf(response, capacity, "command format error");
+        return -1;
+    }
+    if (bridge_command(command, response, capacity) < 0) {
+        snprintf(response, capacity, "bridge access failed: %s", strerror(errno));
+        return -1;
+    }
+    length = snprintf(prefix, sizeof(prefix), "OK pmu_status name=%s powered=", name);
+    if (length < 0 || (size_t)length >= sizeof(prefix)) {
+        snprintf(response, capacity, "prefix format error");
+        return -1;
+    }
+    if (strncmp(response, prefix, (size_t)length) != 0) {
+        return -1;
+    }
+    if (response[length] == '1' && response[length + 1] == '\0') {
+        *powered = 1;
+        return 0;
+    }
+    if (response[length] == '0' && response[length + 1] == '\0') {
+        *powered = 0;
+        return 0;
+    }
+    return -1;
+}
+
+static void check_pmu(void)
+{
+    static const char expected_list[] =
+        "OK pmu_list count=19 "
+        "names=npu,nputop,npu0,npu1,gpu,nvm,sdgmac,usb,php,subphp,"
+        "audio,vepu0,vepu1,vpu,vdec,vi,vo0,vo1,vop";
+    char buffer[BRIDGE_BUFFER];
+    char response[BRIDGE_BUFFER];
+    size_t index;
+    int powered_count = 0;
+    int off_count = 0;
+
+    if (bridge_command("pmu list", buffer, sizeof(buffer)) < 0) {
+        fail("pmu_list", "bridge access failed: %s", strerror(errno));
+        return;
+    }
+    if (strcmp(buffer, expected_list) != 0) {
+        fail("pmu_list", "unexpected response: %s", buffer);
+        return;
+    }
+    printf("RK4D_PMU_LIST_OK count=%d\n", (int)PMU_DOMAIN_COUNT);
+
+    for (index = 0; index < PMU_DOMAIN_COUNT; index++) {
+        int first = -1;
+        int second = -1;
+
+        if (pmu_read_status(pmu_domains[index], &first,
+                            response, sizeof(response)) != 0) {
+            fail("pmu_status", "domain=%s read: %s", pmu_domains[index], response);
+            return;
+        }
+        /* Second read: the bridge must reflect live status bits and the
+         * power state must not drift while the test runs. */
+        if (pmu_read_status(pmu_domains[index], &second,
+                            response, sizeof(response)) != 0) {
+            fail("pmu_status", "domain=%s second read: %s", pmu_domains[index], response);
+            return;
+        }
+        if (first != second) {
+            fail("pmu_status", "domain=%s unstable: first=%d second=%d",
+                 pmu_domains[index], first, second);
+            return;
+        }
+        if (first) {
+            powered_count++;
+        } else {
+            off_count++;
+        }
+    }
+    printf("RK4D_PMU_STATUS_OK domains=%d powered=%d off=%d\n",
+           (int)PMU_DOMAIN_COUNT, powered_count, off_count);
+
+    if (bridge_command("pmu status not-a-domain", buffer, sizeof(buffer)) < 0) {
+        fail("pmu_reject", "bridge access failed: %s", strerror(errno));
+        return;
+    }
+    if (strcmp(buffer, "ERR EINVAL unknown domain") != 0) {
+        fail("pmu_reject", "unexpected response: %s", buffer);
+        return;
+    }
+    printf("RK4D_PMU_REJECT_OK domain=not-a-domain\n");
+    printf("RK4D_PMU_OK\n");
+}
+
 static int check_sysreg_whitelist(unsigned long *value_0x40)
 {
     static const unsigned long offsets[] = {0x0, 0x4, 0x8, 0x40};
@@ -1250,6 +1361,7 @@ int main(int argc, char **argv)
     check_timer();
     check_gic();
     check_pll();
+    check_pmu();
     check_sysreg();
     check_uart_loopback();
 
