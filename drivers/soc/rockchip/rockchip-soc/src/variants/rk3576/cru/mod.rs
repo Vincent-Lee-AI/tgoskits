@@ -10,9 +10,6 @@ mod pll;
 pub use pll::{PllId, PllInfo};
 
 const OSC_HZ: u64 = 24_000_000;
-const CPLL_HZ: u64 = 1_000_000_000;
-const GPLL_HZ: u64 = 1_188_000_000;
-const AUPLL_HZ: u64 = 786_432_000;
 
 const CLKSEL_CON_OFFSET: u32 = 0x0300;
 const CLKGATE_CON_OFFSET: u32 = 0x0800;
@@ -68,25 +65,42 @@ const UART2_SCLK_GATE: u32 = 1 << 6;
 const RK3576_PMU0_GRF_SIZE: usize = 0x1000;
 
 #[derive(Clone, Copy)]
+enum ClockSource {
+    Oscillator,
+    Pll(PllId),
+}
+
+#[derive(Clone, Copy)]
 struct ClockParent {
     selector: u32,
-    rate_hz: u64,
+    source: ClockSource,
 }
 
 const CLOCK_PARENTS: [ClockParent; 3] = [
     ClockParent {
         selector: 0,
-        rate_hz: GPLL_HZ,
+        source: ClockSource::Pll(PllId::GPLL),
     },
     ClockParent {
         selector: 1,
-        rate_hz: CPLL_HZ,
+        source: ClockSource::Pll(PllId::CPLL),
     },
     ClockParent {
         selector: 2,
-        rate_hz: OSC_HZ,
+        source: ClockSource::Oscillator,
     },
 ];
+
+/// UART2 mux selectors from `CLKSEL_CON(61)[10:8]` (BSP `clk-rk3576.c`).
+fn uart2_parent_source(selector: u32) -> Option<ClockSource> {
+    match selector {
+        0 => Some(ClockSource::Pll(PllId::GPLL)),
+        1 => Some(ClockSource::Pll(PllId::CPLL)),
+        2 => Some(ClockSource::Pll(PllId::AUPLL)),
+        3 => Some(ClockSource::Oscillator),
+        _ => None,
+    }
+}
 
 #[derive(Clone, Copy)]
 struct RateConfig {
@@ -115,6 +129,16 @@ impl Cru {
     /// Reads a PMU0 GRF register through the bounded [`Syscon`] view.
     pub fn sysreg_read32(&self, offset: usize) -> Result<u32, SysconError> {
         self.sys_grf.read32(offset)
+    }
+
+    /// Resolves a clock source to its current frequency. PLL-backed sources
+    /// are decoded from the running registers so that CRU consumers never
+    /// carry a second copy of the PLL frequency.
+    fn source_rate(&self, source: ClockSource) -> ClockResult<u64> {
+        match source {
+            ClockSource::Oscillator => Ok(OSC_HZ),
+            ClockSource::Pll(id) => self.pll_get_rate(id),
+        }
     }
 
     fn gate(id: ClkId) -> Option<(u32, u32)> {
@@ -160,31 +184,24 @@ impl Cru {
                     .into_iter()
                     .find(|parent| parent.selector == selector)
                     .ok_or_else(|| ClockError::invalid_clock_source(id, selector))?;
-                Ok(parent.rate_hz / u64::from(divider))
+                Ok(self.source_rate(parent.source)? / u64::from(divider))
             }
             SCLK_UART2 => {
                 let value = self.read(clksel_con(UART2_CLKSEL_INDEX));
                 let selector = (value & UART2_MUX_MASK) >> UART2_MUX_SHIFT;
                 let divider = (value & UART2_DIV_MASK) + 1;
-                let parent_hz = match selector {
-                    0 => GPLL_HZ,
-                    1 => CPLL_HZ,
-                    2 => AUPLL_HZ,
-                    3 => OSC_HZ,
-                    _ => {
-                        return Err(ClockError::rate_read_failed(
-                            id,
-                            "fractional UART parent is not modeled",
-                        ));
-                    }
-                };
-                Ok(parent_hz / u64::from(divider))
+                let source = uart2_parent_source(selector).ok_or_else(|| {
+                    ClockError::rate_read_failed(id, "fractional UART parent is not modeled")
+                })?;
+                Ok(self.source_rate(source)? / u64::from(divider))
             }
             CLK_TIMER0_ROOT | CLK_TIMER0 => {
                 let value = self.read(clksel_con(TIMER0_CLKSEL_INDEX));
                 let selector = (value & TIMER0_MUX_MASK) >> TIMER0_MUX_SHIFT;
                 match selector {
-                    TIMER0_PARENT_CPLL_DIV10 => Ok(CPLL_HZ / 10),
+                    TIMER0_PARENT_CPLL_DIV10 => {
+                        Ok(self.source_rate(ClockSource::Pll(PllId::CPLL))? / 10)
+                    }
                     TIMER0_PARENT_XIN24M => Ok(OSC_HZ),
                     _ => Err(ClockError::invalid_clock_source(id, selector)),
                 }
@@ -196,8 +213,9 @@ impl Cru {
     fn clk_set_rate(&mut self, id: ClkId, rate_hz: u64) -> ClockResult<u64> {
         match id {
             CCLK_SRC_SDMMC0 => {
-                let config =
-                    select_rate(rate_hz).ok_or_else(|| ClockError::invalid_rate(id, rate_hz))?;
+                let config = self
+                    .select_rate(rate_hz)?
+                    .ok_or_else(|| ClockError::invalid_rate(id, rate_hz))?;
                 let value = (config.parent.selector << SDMMC_MUX_SHIFT)
                     | ((config.divider - 1) << SDMMC_DIV_SHIFT);
                 self.write_mask(
@@ -304,27 +322,30 @@ impl ClockOp for Cru {
     }
 }
 
-fn select_rate(request_hz: u64) -> Option<RateConfig> {
-    let mut best = None;
-    for parent in CLOCK_PARENTS {
-        for divider in 1..=64 {
-            let rate_hz = parent.rate_hz / u64::from(divider);
-            if rate_hz > request_hz {
-                continue;
-            }
-            if best
-                .as_ref()
-                .is_none_or(|current: &RateConfig| rate_hz > current.rate_hz)
-            {
-                best = Some(RateConfig {
-                    parent,
-                    divider,
-                    rate_hz,
-                });
+impl Cru {
+    fn select_rate(&self, request_hz: u64) -> ClockResult<Option<RateConfig>> {
+        let mut best = None;
+        for parent in CLOCK_PARENTS {
+            let parent_hz = self.source_rate(parent.source)?;
+            for divider in 1..=64 {
+                let rate_hz = parent_hz / u64::from(divider);
+                if rate_hz > request_hz {
+                    continue;
+                }
+                if best
+                    .as_ref()
+                    .is_none_or(|current: &RateConfig| rate_hz > current.rate_hz)
+                {
+                    best = Some(RateConfig {
+                        parent,
+                        divider,
+                        rate_hz,
+                    });
+                }
             }
         }
+        Ok(best)
     }
-    best
 }
 
 const fn clksel_con(index: u32) -> u32 {
@@ -340,12 +361,20 @@ mod tests {
     use alloc::vec;
     use core::ptr::NonNull;
 
-    use super::*;
+    use super::{pll::set_pll_registers, *};
 
     const REGISTER_WORDS: usize = 0x5_0000 / 4;
 
     fn register_offset(offset: u32) -> usize {
         offset as usize / 4
+    }
+
+    /// Programs the PLLs with the U-Boot handoff values used on Rock 4D:
+    /// GPLL 1188 MHz, CPLL 1000 MHz, AUPLL 786.432 MHz (hardware K = 9438).
+    fn program_handoff_plls(registers: &mut [u32]) {
+        set_pll_registers(registers, PllId::GPLL, 198, 2, 1, 0);
+        set_pll_registers(registers, PllId::CPLL, 500, 3, 2, 0);
+        set_pll_registers(registers, PllId::AUPLL, 262, 2, 2, 9438);
     }
 
     #[test]
@@ -376,6 +405,41 @@ mod tests {
         registers[register_offset(clksel_con(UART2_CLKSEL_INDEX))] =
             (UART2_XIN24M_SELECTOR << UART2_MUX_SHIFT) | (8 - 1);
         assert_eq!(cru.clk_get_rate(SCLK_UART2).unwrap(), OSC_HZ / 8);
+    }
+
+    #[test]
+    fn uart2_get_rate_uses_decoded_pll_parents() {
+        let mut registers = vec![0_u32; REGISTER_WORDS];
+        program_handoff_plls(&mut registers);
+        let base = NonNull::new(registers.as_mut_ptr().cast()).unwrap();
+        let cru = Cru::new(base, base);
+        let clksel = register_offset(clksel_con(UART2_CLKSEL_INDEX));
+
+        registers[clksel] = 0 << UART2_MUX_SHIFT;
+        assert_eq!(cru.clk_get_rate(SCLK_UART2).unwrap(), 1_188_000_000);
+
+        registers[clksel] = 1 << UART2_MUX_SHIFT;
+        assert_eq!(cru.clk_get_rate(SCLK_UART2).unwrap(), 1_000_000_000);
+
+        // AUPLL is decoded from registers, including the hardware K = 9438.
+        registers[clksel] = 2 << UART2_MUX_SHIFT;
+        assert_eq!(cru.clk_get_rate(SCLK_UART2).unwrap(), 786_432_037);
+
+        registers[clksel] = 3 << UART2_MUX_SHIFT;
+        assert_eq!(cru.clk_get_rate(SCLK_UART2).unwrap(), OSC_HZ);
+    }
+
+    #[test]
+    fn uart2_fractional_parent_is_rejected() {
+        let mut registers = vec![0_u32; REGISTER_WORDS];
+        let base = NonNull::new(registers.as_mut_ptr().cast()).unwrap();
+        let cru = Cru::new(base, base);
+        registers[register_offset(clksel_con(UART2_CLKSEL_INDEX))] = 4 << UART2_MUX_SHIFT;
+
+        assert!(matches!(
+            cru.clk_get_rate(SCLK_UART2),
+            Err(ClockError::RateReadFailed { .. })
+        ));
     }
 
     #[test]
@@ -484,6 +548,7 @@ mod tests {
     #[test]
     fn sdmmc0_get_rate_decodes_selector_and_divider() {
         let mut registers = vec![0_u32; REGISTER_WORDS];
+        program_handoff_plls(&mut registers);
         let base = NonNull::new(registers.as_mut_ptr().cast()).unwrap();
         let cru = Cru::new(base, base);
 
@@ -500,6 +565,7 @@ mod tests {
     #[test]
     fn sdmmc0_set_rate_selects_nearest_supported_rate() {
         let mut registers = vec![0_u32; REGISTER_WORDS];
+        program_handoff_plls(&mut registers);
         let base = NonNull::new(registers.as_mut_ptr().cast()).unwrap();
         let mut cru = Cru::new(base, base);
 
@@ -514,6 +580,56 @@ mod tests {
                 | (20 - 1) << SDMMC_DIV_SHIFT
         );
         assert_eq!(cru.clk_get_rate(CCLK_SRC_SDMMC0).unwrap(), 50_000_000);
+    }
+
+    #[test]
+    fn sdmmc0_parent_rate_and_selection_track_decoded_gpll() {
+        let mut registers = vec![0_u32; REGISTER_WORDS];
+        program_handoff_plls(&mut registers);
+        let base = NonNull::new(registers.as_mut_ptr().cast()).unwrap();
+        let mut cru = Cru::new(base, base);
+
+        assert_eq!(cru.clk_get_rate(CCLK_SRC_SDMMC0).unwrap(), 1_188_000_000);
+
+        // GPLL M=100, P=2, S=1 -> 600 MHz. The CRU must follow the decoded
+        // rate instead of a stale 1188 MHz constant.
+        set_pll_registers(&mut registers, PllId::GPLL, 100, 2, 1, 0);
+        assert_eq!(cru.clk_get_rate(CCLK_SRC_SDMMC0).unwrap(), 600_000_000);
+
+        // 600 MHz / 2 is the closest rate not above 300 MHz; with the old
+        // constant the CRU would have chosen 1188 MHz / 4 = 297 MHz.
+        assert_eq!(
+            cru.clk_set_rate(CCLK_SRC_SDMMC0, 300_000_000).unwrap(),
+            300_000_000
+        );
+        assert_eq!(
+            registers[register_offset(clksel_con(SDMMC_CLKSEL_INDEX))],
+            (SDMMC_MUX_MASK | SDMMC_DIV_MASK) << 16
+                | (0 << SDMMC_MUX_SHIFT)
+                | (2 - 1) << SDMMC_DIV_SHIFT
+        );
+    }
+
+    #[test]
+    fn sdmmc0_parent_decode_failure_is_reported() {
+        let mut registers = vec![0_u32; REGISTER_WORDS];
+        program_handoff_plls(&mut registers);
+        // Break GPLL's P field while leaving it in normal mode.
+        set_pll_registers(&mut registers, PllId::GPLL, 198, 0, 1, 0);
+        let base = NonNull::new(registers.as_mut_ptr().cast()).unwrap();
+        let mut cru = Cru::new(base, base);
+        let clksel = register_offset(clksel_con(SDMMC_CLKSEL_INDEX));
+        let before = registers[clksel];
+
+        assert!(matches!(
+            cru.clk_get_rate(CCLK_SRC_SDMMC0),
+            Err(ClockError::RateReadFailed { .. })
+        ));
+        assert!(matches!(
+            cru.clk_set_rate(CCLK_SRC_SDMMC0, 50_000_000),
+            Err(ClockError::RateReadFailed { .. })
+        ));
+        assert_eq!(registers[clksel], before);
     }
 
     #[test]
@@ -631,22 +747,32 @@ mod tests {
     #[test]
     fn timer0_get_rate_decodes_source_selection() {
         let mut registers = vec![0_u32; REGISTER_WORDS];
+        program_handoff_plls(&mut registers);
         let base = NonNull::new(registers.as_mut_ptr().cast()).unwrap();
         let cru = Cru::new(base, base);
 
-        assert_eq!(
-            cru.clk_get_rate(CLK_TIMER0).unwrap(),
-            CPLL_HZ / 10
-        );
-        assert_eq!(
-            cru.clk_get_rate(CLK_TIMER0_ROOT).unwrap(),
-            CPLL_HZ / 10
-        );
+        assert_eq!(cru.clk_get_rate(CLK_TIMER0).unwrap(), 100_000_000);
+        assert_eq!(cru.clk_get_rate(CLK_TIMER0_ROOT).unwrap(), 100_000_000);
 
         registers[register_offset(clksel_con(TIMER0_CLKSEL_INDEX))] =
             TIMER0_PARENT_XIN24M << TIMER0_MUX_SHIFT;
         assert_eq!(cru.clk_get_rate(CLK_TIMER0).unwrap(), OSC_HZ);
         assert_eq!(cru.clk_get_rate(CLK_TIMER0_ROOT).unwrap(), OSC_HZ);
+    }
+
+    #[test]
+    fn timer0_get_rate_tracks_decoded_cpll() {
+        let mut registers = vec![0_u32; REGISTER_WORDS];
+        program_handoff_plls(&mut registers);
+        let base = NonNull::new(registers.as_mut_ptr().cast()).unwrap();
+        let cru = Cru::new(base, base);
+
+        assert_eq!(cru.clk_get_rate(CLK_TIMER0).unwrap(), 100_000_000);
+
+        // CPLL M=250, P=3, S=2 -> 500 MHz, so the div-10 timer root is 50 MHz.
+        set_pll_registers(&mut registers, PllId::CPLL, 250, 3, 2, 0);
+        assert_eq!(cru.clk_get_rate(CLK_TIMER0).unwrap(), 50_000_000);
+        assert_eq!(cru.clk_get_rate(CLK_TIMER0_ROOT).unwrap(), 50_000_000);
     }
 
     #[test]

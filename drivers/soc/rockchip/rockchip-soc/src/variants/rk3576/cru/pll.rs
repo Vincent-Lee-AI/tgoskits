@@ -225,6 +225,21 @@ fn decode_rate(m: u32, p: u32, s: u32, k: u32, ddr_double: bool) -> Result<u64, 
     Ok(if ddr_double { rate * 2 } else { rate })
 }
 
+/// Programs one PLL's registers into normal mode for host tests. Kept out of
+/// production builds; CRU parent-rate tests use it to model the handoff state.
+#[cfg(test)]
+pub(super) fn set_pll_registers(registers: &mut [u32], id: PllId, m: u32, p: u32, s: u32, k: u32) {
+    let cfg = config(id);
+    let index = |offset: u32| offset as usize / 4;
+    registers[index(cfg.con_offset)] = m;
+    registers[index(cfg.con_offset + PLL_CON1_OFFSET)] = (s << PLLCON1_S_SHIFT) | p;
+    registers[index(cfg.con_offset + PLL_CON2_OFFSET)] = k;
+    registers[index(cfg.con_offset + PLL_CON6_OFFSET)] = 1 << PLLCON6_LOCK_SHIFT;
+    if let Some((offset, shift)) = cfg.mode {
+        registers[index(offset)] |= PLL_MODE_NORMAL << shift;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use alloc::vec;
@@ -239,14 +254,7 @@ mod tests {
     }
 
     fn set_pll(registers: &mut [u32], id: PllId, m: u32, p: u32, s: u32, k: u32) {
-        let cfg = config(id);
-        registers[index(cfg.con_offset)] = m;
-        registers[index(cfg.con_offset + PLL_CON1_OFFSET)] = (s << PLLCON1_S_SHIFT) | p;
-        registers[index(cfg.con_offset + PLL_CON2_OFFSET)] = k;
-        registers[index(cfg.con_offset + PLL_CON6_OFFSET)] = 1 << PLLCON6_LOCK_SHIFT;
-        if let Some((offset, shift)) = cfg.mode {
-            registers[index(offset)] |= PLL_MODE_NORMAL << shift;
-        }
+        set_pll_registers(registers, id, m, p, s, k);
     }
 
     fn cru_with(registers: &mut [u32]) -> Cru {
