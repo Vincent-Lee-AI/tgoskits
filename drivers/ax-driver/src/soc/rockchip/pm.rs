@@ -12,14 +12,23 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use alloc::{collections::BTreeMap, vec::Vec};
+use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 
+use ax_sync::{RawSpinLock, RawSpinLockUnpinnedGuard};
 use log::{debug, info};
 use rdif_power::{Interface as PowerInterface, PowerDomainId, PowerError};
 use rdrive::{DriverGeneric, probe::OnProbeError, register::ProbeFdt};
 use rockchip_pm::{PmError, PowerDomain, RkBoard, RockchipPM};
 
 use crate::mmio::iomap;
+
+type SharedPm = Arc<RawSpinLock<RockchipPM>>;
+
+fn lock_pm(pm: &SharedPm) -> RawSpinLockUnpinnedGuard<'_, RockchipPM> {
+    // SAFETY: PMU operations are serialized by this lock, which excludes
+    // same-CPU re-entry around register transactions.
+    unsafe { pm.lock_raw() }
+}
 
 crate::model_register!(
     name: "Rockchip Pm",
@@ -68,19 +77,23 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
         })?;
 
     let mmio_base = iomap(base_reg.address as usize, mmio_size)?;
-    let pm = RockchipPM::new(mmio_base, board);
-    let pm = PowerDrv {
+    let pm: SharedPm = Arc::new(RawSpinLock::new(RockchipPM::new(mmio_base, board)));
+
+    #[cfg(feature = "rk3576-test")]
+    plat_dev.register(Rk3576PmuTest::new("rk3576-pmu-test", pm.clone()));
+
+    let pm_drv = PowerDrv {
         pm,
         parents: domain_parent_map(info.node),
     };
 
-    plat_dev.register(rdif_power::Power::new(pm));
+    plat_dev.register(rdif_power::Power::new(pm_drv));
     info!("Rockchip power-domain provider registered successfully");
     Ok(())
 }
 
 struct PowerDrv {
-    pm: RockchipPM,
+    pm: SharedPm,
     parents: BTreeMap<PowerDomainId, PowerDomainId>,
 }
 
@@ -95,7 +108,7 @@ impl PowerInterface for PowerDrv {
         let mut path = Vec::new();
         self.collect_power_on_path(id, &mut path)?;
         for domain in path.into_iter().rev() {
-            self.pm
+            lock_pm(&self.pm)
                 .power_domain_on(to_rockchip_domain(domain)?)
                 .map_err(map_pm_error)?;
             debug!("Rockchip power domain {:#x} enabled", domain.raw());
@@ -104,8 +117,15 @@ impl PowerInterface for PowerDrv {
     }
 
     fn power_off(&mut self, id: PowerDomainId) -> Result<(), PowerError> {
-        self.pm
+        lock_pm(&self.pm)
             .power_domain_off(to_rockchip_domain(id)?)
+            .map_err(map_pm_error)
+    }
+
+    fn is_powered(&self, id: PowerDomainId) -> Result<bool, PowerError> {
+        let domain = to_rockchip_domain(id)?;
+        lock_pm(&self.pm)
+            .is_domain_powered(domain)
             .map_err(map_pm_error)
     }
 }
@@ -178,6 +198,63 @@ fn domain_id(node: rdrive::probe::fdt::NodeType<'_>) -> Option<PowerDomainId> {
         .get_property("reg")
         .and_then(|prop| prop.get_u32())
         .map(PowerDomainId::from)
+}
+
+/// Test-only provider exposing read-only power-domain observation through the
+/// production `RockchipPM` methods. No on/off path is reachable from here.
+#[cfg(feature = "rk3576-test")]
+pub(crate) struct Rk3576PmuTest {
+    name: &'static str,
+    pm: SharedPm,
+}
+
+#[cfg(feature = "rk3576-test")]
+impl Rk3576PmuTest {
+    pub(crate) fn new(name: &'static str, pm: SharedPm) -> Self {
+        Self { name, pm }
+    }
+
+    pub(crate) fn list(&self) -> Vec<(usize, &'static str)> {
+        lock_pm(&self.pm).list_domains()
+    }
+
+    pub(crate) fn status(&self, name: &str) -> Result<bool, &'static str> {
+        let Some(domain) = lock_pm(&self.pm).get_power_dowain_by_name(name) else {
+            return Err("EINVAL unknown domain");
+        };
+        lock_pm(&self.pm)
+            .is_domain_powered(domain)
+            .map_err(|_| "EIO pmu status read failed")
+    }
+}
+
+#[cfg(feature = "rk3576-test")]
+impl DriverGeneric for Rk3576PmuTest {
+    fn name(&self) -> &str {
+        self.name
+    }
+}
+
+#[cfg(feature = "rk3576-test")]
+unsafe impl Send for Rk3576PmuTest {}
+
+#[cfg(feature = "rk3576-test")]
+fn with_pmu_test<T>(f: impl FnOnce(&Rk3576PmuTest) -> T) -> Result<T, &'static str> {
+    let device = rdrive::get_one::<Rk3576PmuTest>().ok_or("EIO PMU test provider not found")?;
+    let driver = device.lock().map_err(|_| "EIO PMU test lock failed")?;
+    Ok(f(&driver))
+}
+
+/// Lists all observable power domains as `(id, name)` pairs.
+#[cfg(feature = "rk3576-test")]
+pub fn rk3576_pmu_list() -> Result<Vec<(usize, &'static str)>, &'static str> {
+    with_pmu_test(|pmu| pmu.list())
+}
+
+/// Reads the live power state of one named power domain.
+#[cfg(feature = "rk3576-test")]
+pub fn rk3576_pmu_status(name: &str) -> Result<bool, &'static str> {
+    with_pmu_test(|pmu| pmu.status(name))?
 }
 
 #[cfg(test)]
