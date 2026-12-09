@@ -31,6 +31,7 @@
 
 extern crate alloc;
 
+use alloc::vec::Vec;
 use core::ptr::NonNull;
 
 use mbarrier::mb;
@@ -167,6 +168,27 @@ impl RockchipPM {
             }
         }
         None
+    }
+
+    /// List all known power domains as `(id, name)` pairs, sorted by id.
+    pub fn list_domains(&self) -> Vec<(usize, &'static str)> {
+        self.info
+            .domains
+            .iter()
+            .map(|(domain, info)| (domain.0, info.name))
+            .collect()
+    }
+
+    /// Read the live power state of a domain from the status bits.
+    ///
+    /// This never returns a cached value; each call reads the PMU status
+    /// registers.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PmError::DomainNotFound` if the domain does not exist.
+    pub fn is_domain_powered(&self, domain: PowerDomain) -> PmResult<bool> {
+        self.is_domain_on(&domain)
     }
 
     /// Turn on the specified power domain
@@ -382,3 +404,8 @@ impl DriverGeneric for RockchipPM {
         "Rockchip-PM"
     }
 }
+
+// SAFETY: `RockchipPM` only holds a raw MMIO base pointer and immutable
+// domain metadata. All register accesses go through the owner's lock, so
+// sharing the value across threads is safe as long as access is serialized.
+unsafe impl Send for RockchipPM {}
