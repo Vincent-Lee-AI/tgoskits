@@ -14,11 +14,14 @@
  *   gic           GICv2 info, Timer SPI 45 count, read-only affinity, SGI 15 IPI
  *   pll           read-only PLL rate/mode/lock decode for all seven RK3576 PLLs
  *   pmu           read-only status of all nineteen RK3576 power domains
+ *   uart_throughput  1.5 Mbaud full-duplex loopback throughput, >= 90 % of
+ *                    the theoretical 150000 B/s (8N1)
  *
  * Markers:
  *   RK4D_GIC_OK / RK4D_GIC_IPI_OK / RK4D_GIC_SLICE_OK
  *   RK4D_PLL_INFO_OK / RK4D_PLL_GET_OK / RK4D_PLL_LOCK_OK / RK4D_PLL_SLICE_OK
  *   RK4D_PMU_LIST_OK / RK4D_PMU_STATUS_OK / RK4D_PMU_REJECT_OK / RK4D_PMU_OK
+ *   RK4D_UART_THROUGHPUT / RK4D_UART_OK
  *   RK4D_SLICE_OK
  *   RK4D_SLICE_FAIL <case> <detail>
  */
@@ -34,6 +37,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <termios.h>
+#include <time.h>
 #include <unistd.h>
 
 #define BRIDGE_PATH "/sys/kernel/debug/rockchip_test"
@@ -46,6 +50,11 @@
 #define LOOPBACK_REPEAT_ROUNDS 8
 #define DEFAULT_EXPECT_HZ 24000000ULL
 #define BRIDGE_BUFFER 256
+#define THROUGHPUT_TOTAL 65536
+#define THROUGHPUT_CHUNK 4096
+#define THROUGHPUT_TIMEOUT_MS 3000
+/* 1500000 baud, 8N1 -> 10 bits per byte -> 150000 B/s theoretical */
+#define THROUGHPUT_MIN_BPS 135000ULL
 
 static int failures;
 
@@ -1271,6 +1280,119 @@ static void run_termios_readback(int fd)
     printf("RK4D_UART_TERMIOS cs8=1 parity=0 stop=1 speed=115200 ok\n");
 }
 
+static unsigned long long monotonic_us(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (unsigned long long)ts.tv_sec * 1000000ULL +
+           (unsigned long long)ts.tv_nsec / 1000ULL;
+}
+
+/* Full-duplex loopback throughput at 1.5 Mbaud: write and read the same
+ * ttyS2 simultaneously (TX-RX shorted on the header), so the link carries
+ * THROUGHPUT_TOTAL bytes in each direction at the same time. */
+static void run_uart_throughput(int fd)
+{
+    static unsigned char payload[THROUGHPUT_TOTAL];
+    unsigned char received[THROUGHPUT_CHUNK];
+    size_t tx = 0;
+    size_t rx = 0;
+    unsigned long long start_us;
+    unsigned long long elapsed_us;
+    unsigned long long tx_bps;
+    unsigned long long rx_bps;
+    size_t i;
+
+#ifdef B1500000
+    if (apply_raw_speed(fd, B1500000) != 0) {
+        printf("RK4D_UART_THROUGHPUT baud=1500000 skipped: %s\n", strerror(errno));
+        return;
+    }
+#else
+    printf("RK4D_UART_THROUGHPUT baud=1500000 skipped: unsupported speed\n");
+    return;
+#endif
+
+    for (i = 0; i < sizeof(payload); i++) {
+        payload[i] = (unsigned char)(i * 31 + 7);
+    }
+
+    tcflush(fd, TCIOFLUSH);
+    start_us = monotonic_us();
+
+    while (rx < sizeof(payload)) {
+        struct pollfd poll_fd;
+        size_t chunk;
+        ssize_t count;
+
+        if (monotonic_us() - start_us >
+            (unsigned long long)THROUGHPUT_TIMEOUT_MS * 1000ULL) {
+            break;
+        }
+
+        if (tx < sizeof(payload)) {
+            chunk = sizeof(payload) - tx;
+            if (chunk > sizeof(received)) {
+                chunk = sizeof(received);
+            }
+            count = write(fd, payload + tx, chunk);
+            if (count > 0) {
+                tx += (size_t)count;
+            } else if (count < 0 && errno != EAGAIN && errno != EINTR) {
+                fail("uart_throughput", "write: %s", strerror(errno));
+                return;
+            }
+        }
+
+        chunk = sizeof(payload) - rx;
+        if (chunk > sizeof(received)) {
+            chunk = sizeof(received);
+        }
+        count = read(fd, received, chunk);
+        if (count > 0) {
+            for (i = 0; i < (size_t)count; i++) {
+                if (received[i] != payload[rx + i]) {
+                    fail("uart_throughput", "payload mismatch at rx=%zu", rx + i);
+                    return;
+                }
+            }
+            rx += (size_t)count;
+        } else if (count < 0 && errno != EAGAIN && errno != EINTR) {
+            fail("uart_throughput", "read: %s", strerror(errno));
+            return;
+        } else {
+            poll_fd.fd = fd;
+            poll_fd.events = POLLIN;
+            poll_fd.revents = 0;
+            if (poll(&poll_fd, 1, 20) < 0 && errno != EINTR) {
+                break;
+            }
+        }
+    }
+
+    elapsed_us = monotonic_us() - start_us;
+    if (rx < sizeof(payload) || elapsed_us == 0) {
+        fail("uart_throughput", "incomplete tx=%zu rx=%zu of %d within %d ms",
+             tx, rx, THROUGHPUT_TOTAL, THROUGHPUT_TIMEOUT_MS);
+        return;
+    }
+
+    tx_bps = (unsigned long long)tx * 1000000ULL / elapsed_us;
+    rx_bps = (unsigned long long)rx * 1000000ULL / elapsed_us;
+    printf("RK4D_UART_THROUGHPUT baud=1500000 bytes=%d elapsed_us=%llu "
+           "tx_kBps=%llu rx_kBps=%llu samples=1\n",
+           THROUGHPUT_TOTAL, elapsed_us, tx_bps / 1000, rx_bps / 1000);
+
+    if (tx_bps < THROUGHPUT_MIN_BPS || rx_bps < THROUGHPUT_MIN_BPS) {
+        fail("uart_throughput",
+             "below 90%% of theoretical: tx=%llu rx=%llu min=%llu B/s",
+             tx_bps, rx_bps, THROUGHPUT_MIN_BPS);
+        return;
+    }
+    printf("RK4D_UART_OK\n");
+}
+
 static void check_uart_loopback(void)
 {
     struct termios saved;
@@ -1319,6 +1441,7 @@ static void check_uart_loopback(void)
     run_loopback_repeat(fd);
     run_loopback_bauds(fd);
     run_termios_readback(fd);
+    run_uart_throughput(fd);
 
     tcsetattr(fd, TCSANOW, &saved);
     close(fd);
