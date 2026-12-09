@@ -136,6 +136,8 @@ fn run_rockchip_test_command(data: &[u8]) {
         "pll list" => run_pll_list(),
         command if command.starts_with("pll get ") => run_pll_get(command),
         command if command.starts_with("pll lock ") => run_pll_lock(command),
+        "pmu list" => run_pmu_list(),
+        command if command.starts_with("pmu status ") => run_pmu_status(command),
         _ => String::from("ERR EINVAL unknown command\n"),
     };
     *ROCKCHIP_TEST_RESULT.lock() = response;
@@ -362,6 +364,35 @@ fn run_pll_lock(command: &str) -> alloc::string::String {
 
 #[cfg(feature = "rk3576-test")]
 const DEFERRED_RESET_IDS: [u64; 5] = [536, 537, 538, 539, 540];
+
+#[cfg(feature = "rk3576-test")]
+fn run_pmu_list() -> alloc::string::String {
+    use alloc::string::ToString;
+
+    match ax_driver::soc::rk3576_pmu_list() {
+        Ok(domains) => {
+            let names = domains
+                .iter()
+                .map(|(_, name)| name.to_string())
+                .collect::<alloc::vec::Vec<_>>()
+                .join(",");
+            alloc::format!("OK pmu_list count={} names={}\n", domains.len(), names)
+        }
+        Err(err) => alloc::format!("ERR {err}\n"),
+    }
+}
+
+#[cfg(feature = "rk3576-test")]
+fn run_pmu_status(command: &str) -> alloc::string::String {
+    let name = command_argument(command, "pmu status ");
+    match ax_driver::soc::rk3576_pmu_status(name) {
+        Ok(powered) => alloc::format!(
+            "OK pmu_status name={name} powered={}\n",
+            u8::from(powered)
+        ),
+        Err(err) => alloc::format!("ERR {err}\n"),
+    }
+}
 
 #[cfg(feature = "rk3576-test")]
 fn parse_reset_id(text: &str) -> Option<u64> {
