@@ -138,6 +138,9 @@ fn run_rockchip_test_command(data: &[u8]) {
         command if command.starts_with("pll lock ") => run_pll_lock(command),
         "pmu list" => run_pmu_list(),
         command if command.starts_with("pmu status ") => run_pmu_status(command),
+        command if command.starts_with("uart loopback-internal ") => {
+            run_uart_loopback_internal(command)
+        }
         _ => String::from("ERR EINVAL unknown command\n"),
     };
     *ROCKCHIP_TEST_RESULT.lock() = response;
@@ -391,6 +394,46 @@ fn run_pmu_status(command: &str) -> alloc::string::String {
             u8::from(powered)
         ),
         Err(err) => alloc::format!("ERR {err}\n"),
+    }
+}
+
+/// One-shot internal-loopback self-test on the whitelisted non-console port.
+///
+/// Runs the transaction through the serial runtime handle so the port lock and
+/// register gate exclude the worker and the emergency path. Only `ttyS2` is
+/// accepted; the console UART is never touched (design §5.4 whitelist).
+#[cfg(feature = "rk3576-test")]
+fn run_uart_loopback_internal(command: &str) -> alloc::string::String {
+    use alloc::{format, string::String};
+
+    let tty = command_argument(command, "uart loopback-internal ");
+    if tty != "ttyS2" {
+        return String::from("ERR EPERM uart not whitelisted\n");
+    }
+    let Some(runtime) = ax_runtime::serial::runtimes()
+        .iter()
+        .find(|serial| ax_runtime::console::tty_number(serial) == Some(2))
+    else {
+        return String::from("ERR ENOENT ttyS2 runtime not found\n");
+    };
+
+    let pattern: [u8; 32] = core::array::from_fn(|index| index as u8);
+    match runtime.loopback_selftest(&pattern) {
+        Ok(report)
+            if report.sent == pattern.len()
+                && report.received == pattern.len()
+                && report.mismatches == 0 =>
+        {
+            format!(
+                "OK uart_loopback_internal tty={tty} sent={} received={} mismatches={}\n",
+                report.sent, report.received, report.mismatches
+            )
+        }
+        Ok(report) => format!(
+            "ERR EIO uart_loopback_internal tty={tty} sent={} received={} mismatches={}\n",
+            report.sent, report.received, report.mismatches
+        ),
+        Err(err) => format!("ERR {err} uart_loopback_internal tty={tty}\n"),
     }
 }
 
