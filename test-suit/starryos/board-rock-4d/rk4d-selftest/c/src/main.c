@@ -5,6 +5,7 @@
  *   device        /dev/ttyS2 exists and /dev/ttyS0 is still present
  *   bridge        read-only debugfs bridge answers the documented commands
  *   clk           UART2 baud clock is readable and matches the expected rate
+ *   uart_loopback_internal  kernel-side MCR.LOOP data-path self-test on ttyS2
  *   uart_loopback ASCII TX/RX short on the 40-pin header returns the sent bytes
  *   loopback_binary  32-byte 0x00..0x1F pattern
  *   loopback_extreme 64-byte 0x00/0xFF/0x55/0xAA pattern
@@ -21,7 +22,7 @@
  *   RK4D_GIC_OK / RK4D_GIC_IPI_OK / RK4D_GIC_SLICE_OK
  *   RK4D_PLL_INFO_OK / RK4D_PLL_GET_OK / RK4D_PLL_LOCK_OK / RK4D_PLL_SLICE_OK
  *   RK4D_PMU_LIST_OK / RK4D_PMU_STATUS_OK / RK4D_PMU_REJECT_OK / RK4D_PMU_OK
- *   RK4D_UART_THROUGHPUT / RK4D_UART_OK
+ *   RK4D_UART_LOOPBK_OK / RK4D_UART_THROUGHPUT / RK4D_UART_OK
  *   RK4D_SLICE_OK
  *   RK4D_SLICE_FAIL <case> <detail>
  */
@@ -1393,6 +1394,16 @@ static void run_uart_throughput(int fd)
     printf("RK4D_UART_OK\n");
 }
 
+static void check_uart_loopback_internal(void)
+{
+    if (expect_bridge("uart_loopbk_internal", "uart loopback-internal ttyS2",
+                      "OK uart_loopback_internal tty=ttyS2 sent=32 received=32 mismatches=0",
+                      "internal loopback") != 0) {
+        return;
+    }
+    printf("RK4D_UART_LOOPBK_OK tty=ttyS2 sent=32 received=32 mismatches=0\n");
+}
+
 static void check_uart_loopback(void)
 {
     struct termios saved;
@@ -1486,6 +1497,7 @@ int main(int argc, char **argv)
     check_pll();
     check_pmu();
     check_sysreg();
+    check_uart_loopback_internal();
     check_uart_loopback();
 
     if (failures != 0) {
