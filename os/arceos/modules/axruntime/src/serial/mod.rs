@@ -403,6 +403,23 @@ impl SerialRuntimeHandle {
         &self.shared.info
     }
 
+    /// Runs one internal-loopback data-path self-test on this port.
+    ///
+    /// The whole transaction runs inside [`RuntimeShared::with_port`], which
+    /// holds the port lock and the UART register gate, so it cannot overlap
+    /// the worker's TX/RX or the panic emergency output. Ports without an
+    /// internal loopback path report [`rdif_serial::ConfigError::Unsupported`];
+    /// if the emergency path owns the registers the test reports
+    /// [`rdif_serial::ConfigError::RegisterError`] without touching hardware.
+    pub fn loopback_selftest(
+        &self,
+        pattern: &[u8],
+    ) -> Result<rdif_serial::LoopbackReport, rdif_serial::ConfigError> {
+        self.shared
+            .with_port(|port| port.loopback_test(pattern))
+            .unwrap_or(Err(rdif_serial::ConfigError::RegisterError))
+    }
+
     /// Injects a diagnostic only after the real worker is blocked with an
     /// attached IRQ waiter. No normal log/doorbell wake is generated.
     #[cfg(feature = "fault-injection")]

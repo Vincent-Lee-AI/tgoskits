@@ -9,13 +9,22 @@ mod registers;
 
 use bitflags::Flags;
 use rdif_serial::{
-    Config, ConfigError, DataBits, IRQ_RX_BATCH_CAPACITY, IrqRxBatch, Parity, RxErrorFlags, RxFlag,
-    RxSample, SerialEventSet, SerialIrqEvent, SerialIrqReport, SerialParts, SplitUart, StopBits,
-    UartEmergencyTx, UartInfo, UartIrq, UartPort,
+    Config, ConfigError, DataBits, IRQ_RX_BATCH_CAPACITY, IrqRxBatch, LoopbackReport, Parity,
+    RxErrorFlags, RxFlag, RxSample, SerialEventSet, SerialIrqEvent, SerialIrqReport, SerialParts,
+    SplitUart, StopBits, UartEmergencyTx, UartInfo, UartIrq, UartPort,
 };
 use registers::*;
 
 use crate::{PollingUart, SerialDirection, SerialEvent, TransBytesError, TransferError};
+
+/// Maximum pattern length accepted by one loopback self-test. The test window
+/// must stay short so it cannot occupy a console port for long.
+pub(crate) const MAX_LOOPBACK_PATTERN: usize = 64;
+
+/// Polling budget for the loopback self-test. One byte round-trips in
+/// microseconds at 1.5 Mbaud; this bound covers even slow buses while still
+/// guaranteeing the spin terminates.
+const LOOPBACK_POLL_LIMIT: usize = 2_000_000;
 
 pub mod dw_apb;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -387,6 +396,62 @@ impl<T: Kind> UartPort for Ns16550<T> {
         }
         ready
     }
+
+    fn loopback_test(&mut self, pattern: &[u8]) -> Result<LoopbackReport, ConfigError> {
+        if pattern.is_empty() || pattern.len() > MAX_LOOPBACK_PATTERN {
+            return Err(ConfigError::Unsupported);
+        }
+
+        let original_ier: InterruptEnableFlags = self.read_flags(UART_IER);
+        let original_mcr: ModemControlFlags = self.read_flags(UART_MCR);
+
+        // Device interrupts must stay masked for the whole call: otherwise the
+        // IRQ endpoint would consume the looped-back bytes as external input
+        // and the test data would leak into the tty receive queue.
+        self.write_flags(UART_IER, InterruptEnableFlags::empty());
+        self.drain_loopback_rx();
+        // Wait for the transmitter to drain before entering loopback so bytes
+        // still queued for the console are not pulled into the loopback path.
+        let _tx_idle = self.wait_loopback_lsr(LineStatusFlags::TRANSMITTER_EMPTY);
+        // MCR.LOOP wires TX straight back to RX and isolates the external
+        // pins: no byte leaves the connector during the test window.
+        self.write_flags(UART_MCR, original_mcr | ModemControlFlags::LOOPBACK_ENABLE);
+
+        let mut report = LoopbackReport::default();
+        let mut failure = None;
+        for &byte in pattern {
+            if !self.wait_loopback_lsr(LineStatusFlags::TRANSMITTER_HOLDING_EMPTY) {
+                failure = Some(ConfigError::Timeout);
+                break;
+            }
+            self.base.write_reg(UART_THR, byte);
+            report.sent += 1;
+
+            if !self.wait_loopback_lsr(LineStatusFlags::DATA_READY) {
+                failure = Some(ConfigError::Timeout);
+                break;
+            }
+            let received = self.base.read_reg(UART_RBR);
+            report.received += 1;
+            if received != byte {
+                report.mismatches += 1;
+            }
+        }
+
+        // Restore the port on every path: leave loopback, drop leftover bytes,
+        // rearm the previous interrupt enables.
+        self.write_flags(UART_MCR, original_mcr);
+        self.drain_loopback_rx();
+        self.write_flags(UART_IER, original_ier);
+        // Discard LSR error bits collected during the test so the next IRQ
+        // does not report them as a fresh event.
+        self.saved_lsr = LineStatusFlags::empty();
+
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(report),
+        }
+    }
 }
 
 impl<T: Kind> SplitUart for Ns16550<T> {
@@ -438,6 +503,28 @@ impl<T: Kind> Ns16550<T> {
 
     fn write_flags<F: Flags<Bits = u8>>(&mut self, reg: u8, val: F) {
         self.base.write_reg(reg, val.bits());
+    }
+
+    /// Bounded LSR poll used by the loopback self-test: wait for a status bit.
+    fn wait_loopback_lsr(&self, want: LineStatusFlags) -> bool {
+        for _ in 0..LOOPBACK_POLL_LIMIT {
+            if self.read_flags::<LineStatusFlags>(UART_LSR).contains(want) {
+                return true;
+            }
+            core::hint::spin_loop();
+        }
+        false
+    }
+
+    /// Reads out every byte pending in the receiver without touching FIFO
+    /// reset, so console-side FIFO configuration is preserved.
+    fn drain_loopback_rx(&self) {
+        while self
+            .read_flags::<LineStatusFlags>(UART_LSR)
+            .contains(LineStatusFlags::DATA_READY)
+        {
+            let _: u8 = self.base.read_reg(UART_RBR);
+        }
     }
 
     pub fn pending(&mut self, direction: SerialDirection) -> bool {
@@ -926,6 +1013,20 @@ mod tests {
                     !LineStatusFlags::TRANSMITTER_HOLDING_EMPTY.bits(),
                     Ordering::SeqCst,
                 );
+                // Model the internal loopback path: with MCR.LOOP set the
+                // transmitted byte reappears in the receiver immediately and
+                // the transmitter drains again.
+                if REGS[UART_MCR as usize].load(Ordering::SeqCst)
+                    & ModemControlFlags::LOOPBACK_ENABLE.bits()
+                    != 0
+                {
+                    REGS[UART_RBR as usize].store(val, Ordering::SeqCst);
+                    REGS[UART_LSR as usize].fetch_or(
+                        (LineStatusFlags::DATA_READY | LineStatusFlags::TRANSMITTER_HOLDING_EMPTY)
+                            .bits(),
+                        Ordering::SeqCst,
+                    );
+                }
             }
         }
 
@@ -1014,6 +1115,58 @@ mod tests {
         let mut parts = uart.split();
         parts.control.startup(&Config::new()).unwrap();
         parts
+    }
+
+    #[test]
+    fn loopback_selftest_roundtrips_pattern_and_restores_state() {
+        let (_guard, mut uart) = serial();
+        let original_ier =
+            InterruptEnableFlags::RECEIVED_DATA_AVAILABLE | InterruptEnableFlags::MODEM_STATUS;
+        let original_mcr = ModemControlFlags::DATA_TERMINAL_READY
+            | ModemControlFlags::REQUEST_TO_SEND
+            | ModemControlFlags::OUT_2;
+        REGS[UART_IER as usize].store(original_ier.bits(), Ordering::SeqCst);
+        REGS[UART_MCR as usize].store(original_mcr.bits(), Ordering::SeqCst);
+        REGS[UART_LSR as usize].store(
+            (LineStatusFlags::TRANSMITTER_HOLDING_EMPTY | LineStatusFlags::TRANSMITTER_EMPTY)
+                .bits(),
+            Ordering::SeqCst,
+        );
+
+        let pattern: [u8; 32] = core::array::from_fn(|index| index as u8 ^ 0x5A);
+        let report = uart.loopback_test(&pattern).unwrap();
+
+        assert_eq!(report.sent, 32);
+        assert_eq!(report.received, 32);
+        assert_eq!(report.mismatches, 0);
+        assert_eq!(THR_WRITES.load(Ordering::SeqCst), 32);
+        // The transaction must leave no trace: IER and MCR (including the loop
+        // bit) are exactly as found, and stale LSR state is dropped.
+        assert_eq!(
+            REGS[UART_IER as usize].load(Ordering::SeqCst),
+            original_ier.bits()
+        );
+        assert_eq!(
+            REGS[UART_MCR as usize].load(Ordering::SeqCst),
+            original_mcr.bits()
+        );
+        assert_eq!(uart.saved_lsr, LineStatusFlags::empty());
+    }
+
+    #[test]
+    fn loopback_selftest_rejects_bad_pattern_length() {
+        let (_guard, mut uart) = serial();
+        assert!(matches!(
+            uart.loopback_test(&[]),
+            Err(ConfigError::Unsupported)
+        ));
+        let too_long = [0u8; MAX_LOOPBACK_PATTERN + 1];
+        assert!(matches!(
+            uart.loopback_test(&too_long),
+            Err(ConfigError::Unsupported)
+        ));
+        // Rejected calls must not touch hardware state at all.
+        assert_eq!(THR_WRITES.load(Ordering::SeqCst), 0);
     }
 
     #[test]

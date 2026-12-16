@@ -138,6 +138,19 @@ pub struct UartInfo {
     pub initial_baudrate: u32,
 }
 
+/// Result of one internal-loopback data-path self-test.
+///
+/// `sent` counts bytes handed to the transmitter, `received` counts bytes read
+/// back from the receiver, and `mismatches` counts bytes whose value did not
+/// match the transmitted pattern. A healthy internal loopback has
+/// `sent == received == pattern.len()` and `mismatches == 0`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LoopbackReport {
+    pub sent: usize,
+    pub received: usize,
+    pub mismatches: usize,
+}
+
 /// Independently owned task, hard-IRQ, and emergency-TX endpoints.
 pub struct SerialParts<C, I, E> {
     /// Task-context data and control endpoint.
@@ -216,6 +229,24 @@ pub trait UartPort: Send + 'static {
     /// returned so the maintenance task can immediately continue servicing
     /// them instead of relying on a possibly lost edge.
     fn rearm(&mut self, sources: SerialEventSet) -> SerialEventSet;
+
+    /// Runs one internal-loopback data-path self-test.
+    ///
+    /// The port must transmit every byte of `pattern` through its own
+    /// transmitter and read the same bytes back from its own receiver using
+    /// the device's internal loopback path, not the external pins. Device
+    /// interrupts must stay masked for the whole call so no looped byte can
+    /// leak into the IRQ endpoint, and the previous interrupt/modem
+    /// configuration must be restored before returning, including on error
+    /// paths.
+    ///
+    /// This is a diagnostic transaction: it isolates the chip-internal data
+    /// path from the external line, so it never replaces a real pin loopback.
+    /// The default reports [`ConfigError::Unsupported`] for ports without an
+    /// internal loopback path.
+    fn loopback_test(&mut self, _pattern: &[u8]) -> Result<LoopbackReport, ConfigError> {
+        Err(ConfigError::Unsupported)
+    }
 }
 
 /// UART hard-IRQ endpoint owned by the registered IRQ callback.

@@ -411,6 +411,7 @@ fn runtime_errno(error: &RuntimeError) -> Errno {
             | ConfigError::UnsupportedStopBits
             | ConfigError::UnsupportedParity => Errno::EINVAL,
             ConfigError::Timeout => Errno::ETIMEDOUT,
+            ConfigError::Unsupported => Errno::EOPNOTSUPP,
             ConfigError::RegisterError => Errno::EIO,
         },
         RuntimeError::SerialNotStarted => Errno::EFAULT,
@@ -837,6 +838,10 @@ fn leaf_errno_mappings_hold() -> bool {
         (
             StarryError::Runtime(RuntimeError::SerialConfig(ConfigError::Timeout)),
             Errno::ETIMEDOUT,
+        ),
+        (
+            StarryError::Runtime(RuntimeError::SerialConfig(ConfigError::Unsupported)),
+            Errno::EOPNOTSUPP,
         ),
         (
             StarryError::Runtime(RuntimeError::SerialConfig(ConfigError::RegisterError)),

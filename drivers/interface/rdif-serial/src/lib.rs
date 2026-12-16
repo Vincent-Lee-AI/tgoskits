@@ -26,6 +26,8 @@ pub enum ConfigError {
     RegisterError,
     #[error("UART operation timed out")]
     Timeout,
+    #[error("UART feature not supported by this port")]
+    Unsupported,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

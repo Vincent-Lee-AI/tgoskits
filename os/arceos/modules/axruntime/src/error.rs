@@ -125,6 +125,7 @@ pub(crate) fn runtime_error_to_klib_error(error: RuntimeError) -> KlibError {
             | ConfigError::UnsupportedStopBits
             | ConfigError::UnsupportedParity => KlibError::InvalidInput,
             ConfigError::Timeout => KlibError::TimedOut,
+            ConfigError::Unsupported => KlibError::Unsupported,
             ConfigError::RegisterError => KlibError::Io,
         },
         RuntimeError::ConsoleHandoff(_) => KlibError::BadState,

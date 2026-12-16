@@ -330,6 +330,7 @@ impl From<ConfigError> for Pl011BindError {
             | ConfigError::UnsupportedDataBits
             | ConfigError::UnsupportedStopBits
             | ConfigError::UnsupportedParity
+            | ConfigError::Unsupported
             | ConfigError::RegisterError => Self::Config,
         }
     }
