@@ -26,17 +26,29 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
     let live_fdt =
         rdrive::with_fdt(Clone::clone).ok_or_else(|| OnProbeError::other("live FDT not found"))?;
     let fdt_config = rockchip_fiq_fdt_config(&live_fdt, info.node)?;
+
+    // When the target UART node is enabled, the regular driver (ns16550) owns
+    // it and will probe it normally. Registering the FIQ debugger as well would
+    // put two serial runtimes on the same MMIO block and request the same hwirq
+    // twice, so the debugger only takes over disabled targets (same semantics
+    // as the Rockchip BSP).
+    if !fdt_config.target_disabled {
+        info!(
+            "Rockchip FIQ debugger skipped: UART {} is enabled and owned by the regular driver",
+            fdt_config.uart_path
+        );
+        return Err(OnProbeError::NotMatch);
+    }
+
     let mmio_base = crate::mmio::iomap(
         fdt_config.reg.address as usize,
         fdt_config.reg.size.unwrap_or(0x100) as usize,
     )?;
 
-    if fdt_config.target_disabled {
-        info!(
-            "Rockchip FIQ debugger takes disabled UART alias serial{} at {}",
-            fdt_config.config.serial_id, fdt_config.uart_path
-        );
-    }
+    info!(
+        "Rockchip FIQ debugger takes disabled UART alias serial{} at {}",
+        fdt_config.config.serial_id, fdt_config.uart_path
+    );
 
     let raw = RockchipFiqSerial::new(mmio_base, fdt_config.config);
     let serial = erase_uart(raw);
@@ -192,7 +204,7 @@ mod tests {
 
     #[test]
     fn resolves_fiq_debugger_target_uart_from_alias_even_when_uart_disabled() {
-        let fdt = minimal_fiq_fdt(true, true);
+        let fdt = minimal_fiq_fdt(true, true, "disabled");
         let fiq = fdt.get_by_path("/fiq-debugger").expect("fiq node missing");
 
         let config = rockchip_fiq_fdt_config(&fdt, fiq).expect("parse fiq config");
@@ -208,17 +220,28 @@ mod tests {
     }
 
     #[test]
+    fn enabled_target_uart_is_not_taken_by_fiq_debugger() {
+        // The probe skip is driven by `target_disabled`: an okay UART stays
+        // with the regular ns16550 driver so no duplicate runtime is built.
+        let fdt = minimal_fiq_fdt(true, true, "okay");
+        let fiq = fdt.get_by_path("/fiq-debugger").expect("fiq node missing");
+
+        let config = rockchip_fiq_fdt_config(&fdt, fiq).expect("parse fiq config");
+        assert!(!config.target_disabled);
+    }
+
+    #[test]
     fn rejects_missing_alias_or_non_dw_apb_target() {
-        let fdt = minimal_fiq_fdt(false, true);
+        let fdt = minimal_fiq_fdt(false, true, "disabled");
         let fiq = fdt.get_by_path("/fiq-debugger").expect("fiq node missing");
         assert!(rockchip_fiq_fdt_config(&fdt, fiq).is_err());
 
-        let fdt = minimal_fiq_fdt(true, false);
+        let fdt = minimal_fiq_fdt(true, false, "disabled");
         let fiq = fdt.get_by_path("/fiq-debugger").expect("fiq node missing");
         assert!(rockchip_fiq_fdt_config(&fdt, fiq).is_err());
     }
 
-    fn minimal_fiq_fdt(with_alias: bool, dw_apb: bool) -> Fdt {
+    fn minimal_fiq_fdt(with_alias: bool, dw_apb: bool, uart_status: &str) -> Fdt {
         let mut fdt = Fdt::new();
         let root = fdt.root_id();
         fdt.node_mut(root)
@@ -272,7 +295,7 @@ mod tests {
             .set_property(prop_u32_ls("reg-shift", &[2]));
         fdt.node_mut(uart)
             .unwrap()
-            .set_property(prop_str("status", "disabled"));
+            .set_property(prop_str("status", uart_status));
         fdt
     }
 

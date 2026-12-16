@@ -127,16 +127,35 @@ pub fn take_serial_devices() -> Vec<SerialDevice> {
         return Vec::new();
     }
 
-    rdrive::get_list::<PlatformSerialDevice>()
-        .into_iter()
-        .filter_map(|dev| match SerialDevice::try_from(dev) {
-            Ok(serial) => Some(serial),
+    // Only one serial runtime may own a given MMIO block. When two drivers
+    // claim the same UART (e.g. the FIQ debugger and the ns16550 binding), the
+    // later registration would request the same hwirq twice and race on the
+    // same registers, so keep the first device per physical address.
+    let mut serials: Vec<SerialDevice> = Vec::new();
+    for dev in rdrive::get_list::<PlatformSerialDevice>() {
+        match SerialDevice::try_from(dev) {
+            Ok(serial) => {
+                if let Some(kept) = serials
+                    .iter()
+                    .find(|existing| existing.info.paddr == serial.info.paddr)
+                {
+                    warn!(
+                        "serial {} at {:#x} duplicates {} from {}; keeping the first",
+                        serial.info.name,
+                        serial.info.paddr,
+                        kept.info.name,
+                        kept.info.firmware_path
+                    );
+                    continue;
+                }
+                serials.push(serial);
+            }
             Err(err) => {
                 warn!("failed to take serial device: {err:?}");
-                None
             }
-        })
-        .collect()
+        }
+    }
+    serials
 }
 
 struct SerialFirmwareInfo {
