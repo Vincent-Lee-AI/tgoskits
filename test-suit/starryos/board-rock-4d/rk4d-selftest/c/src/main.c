@@ -62,6 +62,9 @@
 #define THROUGHPUT_TIMEOUT_MS 3000
 /* 1500000 baud, 8N1 -> 10 bits per byte -> 150000 B/s theoretical */
 #define THROUGHPUT_MIN_BPS 135000ULL
+/* A loopback can never beat the wire: samples above the line rate mean the
+ * timing or the unit conversion is broken, or bytes were counted twice. */
+#define THROUGHPUT_MAX_BPS 150000ULL
 #define MEMINFO_PATH "/proc/meminfo"
 /* Rock 4D ships 6 GiB LPDDR5 and U-Boot reports "DRAM: 6 GiB"; a MemTotal
  * below 5.5 GiB means the kernel lost a large chunk of usable RAM. */
@@ -1403,6 +1406,12 @@ static void run_uart_throughput(int fd)
         fail("uart_throughput",
              "below 90%% of theoretical: tx=%llu rx=%llu min=%llu B/s",
              tx_bps, rx_bps, THROUGHPUT_MIN_BPS);
+        return;
+    }
+    if (tx_bps > THROUGHPUT_MAX_BPS || rx_bps > THROUGHPUT_MAX_BPS) {
+        fail("uart_throughput",
+             "above line rate: tx=%llu rx=%llu max=%llu B/s",
+             tx_bps, rx_bps, THROUGHPUT_MAX_BPS);
         return;
     }
     printf("RK4D_UART_OK\n");
