@@ -2,6 +2,9 @@
  * Rock 4D first vertical-slice self test.
  *
  * Cases:
+ *   bridge_absent (--expect-absent mode, for production kernels) the test
+ *                 bridge node must NOT exist: /sys/kernel/debug/rockchip_test
+ *                 is feature-gated and must never reach a production build
  *   device        /dev/ttyS2 exists and /dev/ttyS0 is still present
  *   bridge        read-only debugfs bridge answers the documented commands
  *   clk           UART2 baud clock is readable and matches the expected rate
@@ -23,6 +26,7 @@
  *                 (bandwidth is printed for reference only, not judged)
  *
  * Markers:
+ *   RK4D_BRIDGE_ABSENT_OK
  *   RK4D_GIC_OK / RK4D_GIC_IPI_OK / RK4D_GIC_SLICE_OK
  *   RK4D_PLL_INFO_OK / RK4D_PLL_GET_OK / RK4D_PLL_LOCK_OK / RK4D_PLL_SLICE_OK
  *   RK4D_PMU_LIST_OK / RK4D_PMU_STATUS_OK / RK4D_PMU_REJECT_OK / RK4D_PMU_OK
@@ -148,6 +152,25 @@ static void check_device(void)
         return;
     }
     printf("RK4D_DEVICE %s %s ok\n", UART2_PATH, UART0_PATH);
+}
+
+/* Production-kernel negative: the rk3576-test feature is off there, so the
+ * bridge node must be absent. A present node means the test feature leaked
+ * into a production build. */
+static void check_bridge_absent(void)
+{
+    struct stat status;
+
+    if (stat(BRIDGE_PATH, &status) == 0) {
+        fail("bridge_absent", "%s exists: test feature leaked into production",
+             BRIDGE_PATH);
+        return;
+    }
+    if (errno != ENOENT) {
+        fail("bridge_absent", "stat %s: %s", BRIDGE_PATH, strerror(errno));
+        return;
+    }
+    printf("RK4D_BRIDGE_ABSENT_OK path=%s\n", BRIDGE_PATH);
 }
 
 static void check_bridge(void)
@@ -1579,20 +1602,26 @@ static void usage(const char *program)
 {
     fprintf(stderr,
             "usage: %s --all [--expect-hz <rate>]\n"
-            "  --all        run every vertical-slice case\n"
-            "  --expect-hz  expected uart2 baud clock (default %llu)\n",
-            program, DEFAULT_EXPECT_HZ);
+            "       %s --expect-absent\n"
+            "  --all           run every vertical-slice case\n"
+            "  --expect-hz     expected uart2 baud clock (default %llu)\n"
+            "  --expect-absent production-kernel negative: the test bridge\n"
+            "                  node must not exist (no other case runs)\n",
+            program, program, DEFAULT_EXPECT_HZ);
 }
 
 int main(int argc, char **argv)
 {
     unsigned long long expect_hz = DEFAULT_EXPECT_HZ;
     int run_all = 0;
+    int expect_absent = 0;
     int i;
 
     for (i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--all") == 0) {
             run_all = 1;
+        } else if (strcmp(argv[i], "--expect-absent") == 0) {
+            expect_absent = 1;
         } else if (strcmp(argv[i], "--expect-hz") == 0 && i + 1 < argc) {
             expect_hz = strtoull(argv[++i], NULL, 10);
         } else {
@@ -1600,9 +1629,18 @@ int main(int argc, char **argv)
             return 2;
         }
     }
-    if (!run_all) {
+    if (run_all == expect_absent) {
         usage(argv[0]);
         return 2;
+    }
+    if (expect_absent) {
+        check_bridge_absent();
+        if (failures != 0) {
+            printf("RK4D_SLICE_FAILURES %d\n", failures);
+            return 1;
+        }
+        printf("RK4D_SLICE_OK\n");
+        return 0;
     }
 
     check_device();
