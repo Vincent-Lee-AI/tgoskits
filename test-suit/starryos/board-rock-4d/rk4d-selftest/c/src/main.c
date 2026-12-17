@@ -17,12 +17,17 @@
  *   pmu           read-only status of all nineteen RK3576 power domains
  *   uart_throughput  1.5 Mbaud full-duplex loopback throughput, >= 90 % of
  *                    the theoretical 150000 B/s (8N1)
+ *   mem           /proc/meminfo MemTotal above the 6 GiB board floor, then a
+ *                 32 MiB anonymous mmap written with a formula pattern and
+ *                 read back; the read-back sum must equal the formula sum
+ *                 (bandwidth is printed for reference only, not judged)
  *
  * Markers:
  *   RK4D_GIC_OK / RK4D_GIC_IPI_OK / RK4D_GIC_SLICE_OK
  *   RK4D_PLL_INFO_OK / RK4D_PLL_GET_OK / RK4D_PLL_LOCK_OK / RK4D_PLL_SLICE_OK
  *   RK4D_PMU_LIST_OK / RK4D_PMU_STATUS_OK / RK4D_PMU_REJECT_OK / RK4D_PMU_OK
  *   RK4D_UART_LOOPBK_OK / RK4D_UART_THROUGHPUT / RK4D_UART_OK
+ *   RK4D_MEM_TOTAL_OK / RK4D_MEM_MAP_OK / RK4D_MEM_PATTERN_OK / RK4D_MEM_SLICE_OK
  *   RK4D_SLICE_OK
  *   RK4D_SLICE_FAIL <case> <detail>
  */
@@ -36,6 +41,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <termios.h>
 #include <time.h>
@@ -56,6 +62,14 @@
 #define THROUGHPUT_TIMEOUT_MS 3000
 /* 1500000 baud, 8N1 -> 10 bits per byte -> 150000 B/s theoretical */
 #define THROUGHPUT_MIN_BPS 135000ULL
+#define MEMINFO_PATH "/proc/meminfo"
+/* Rock 4D ships 6 GiB LPDDR5 and U-Boot reports "DRAM: 6 GiB"; a MemTotal
+ * below 5.5 GiB means the kernel lost a large chunk of usable RAM. */
+#define MEM_MIN_TOTAL_KB (5ULL * 1024 * 1024 + 512ULL * 1024)
+/* 32 MiB is far larger than the RK3576 L2, so the write/read pass lands
+ * almost entirely on DDR rather than cache. */
+#define MEM_MAP_BYTES (32UL * 1024 * 1024)
+#define MEM_PATTERN_SEED 0x9E3779B97F4A7C15ULL
 
 static int failures;
 
@@ -1458,6 +1472,100 @@ static void check_uart_loopback(void)
     close(fd);
 }
 
+static unsigned long long rotl64(unsigned long long value, unsigned shift)
+{
+    return (value << shift) | (value >> (64 - shift));
+}
+
+static unsigned long long mem_pattern(size_t index)
+{
+    return MEM_PATTERN_SEED * ((unsigned long long)index + 1ULL) ^
+           rotl64((unsigned long long)index, 17);
+}
+
+static void check_mem(void)
+{
+    unsigned long long total_kb = 0;
+    unsigned long long expected = 0;
+    unsigned long long observed = 0;
+    unsigned long long start_us;
+    unsigned long long elapsed_us;
+    unsigned long long mbps;
+    size_t words = MEM_MAP_BYTES / sizeof(unsigned long long);
+    size_t index;
+    unsigned long long *page;
+    FILE *fp;
+    char line[128];
+
+    fp = fopen(MEMINFO_PATH, "r");
+    if (fp == NULL) {
+        fail("mem_total", "open %s: %s", MEMINFO_PATH, strerror(errno));
+        return;
+    }
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        char *end = NULL;
+
+        if (strncmp(line, "MemTotal:", 9) != 0) {
+            continue;
+        }
+        errno = 0;
+        total_kb = strtoull(line + 9, &end, 10);
+        if (errno != 0 || end == line + 9) {
+            fail("mem_total", "cannot parse MemTotal line: %s", line);
+            fclose(fp);
+            return;
+        }
+        break;
+    }
+    fclose(fp);
+    if (total_kb == 0) {
+        fail("mem_total", "no MemTotal line in %s", MEMINFO_PATH);
+        return;
+    }
+    if (total_kb < MEM_MIN_TOTAL_KB) {
+        fail("mem_total", "MemTotal=%llu kB below floor %llu kB",
+             total_kb, MEM_MIN_TOTAL_KB);
+        return;
+    }
+    printf("RK4D_MEM_TOTAL_OK kb=%llu min=%llu\n", total_kb, MEM_MIN_TOTAL_KB);
+
+    page = mmap(NULL, MEM_MAP_BYTES, PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (page == MAP_FAILED) {
+        fail("mem_map", "mmap %lu bytes: %s", MEM_MAP_BYTES, strerror(errno));
+        return;
+    }
+
+    start_us = monotonic_us();
+    for (index = 0; index < words; index++) {
+        page[index] = mem_pattern(index);
+    }
+    /* Second pass reads the pages back and the expectation is recomputed
+     * from the formula only, so corruption between write and read (bad
+     * rows, wrong mapping, zero-filled pages) changes observed but not
+     * expected. */
+    for (index = 0; index < words; index++) {
+        observed += page[index] + rotl64((unsigned long long)index, 7);
+        expected += mem_pattern(index) + rotl64((unsigned long long)index, 7);
+    }
+    elapsed_us = monotonic_us() - start_us;
+    mbps = elapsed_us ?
+           (2UL * (MEM_MAP_BYTES / (1024UL * 1024UL)) * 1000000UL) / elapsed_us
+           : 0;
+    munmap(page, MEM_MAP_BYTES);
+
+    if (observed != expected) {
+        fail("mem_pattern", "checksum mismatch expected=0x%llx observed=0x%llx",
+             expected, observed);
+        return;
+    }
+    printf("RK4D_MEM_MAP_OK bytes=%lu\n", MEM_MAP_BYTES);
+    printf("RK4D_MEM_PATTERN_OK words=%zu checksum=0x%llx "
+           "elapsed_us=%llu mbps=%llu\n",
+           words, observed, elapsed_us, mbps);
+    printf("RK4D_MEM_SLICE_OK\n");
+}
+
 static void usage(const char *program)
 {
     fprintf(stderr,
@@ -1497,6 +1605,7 @@ int main(int argc, char **argv)
     check_pll();
     check_pmu();
     check_sysreg();
+    check_mem();
     check_uart_loopback_internal();
     check_uart_loopback();
 
