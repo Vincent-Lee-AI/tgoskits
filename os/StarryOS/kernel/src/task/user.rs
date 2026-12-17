@@ -168,6 +168,7 @@ pub fn new_user_task(name: &str, mut uctx: UserContext, set_child_tid: usize) ->
                         // faulting address it fixes up `uctx` (sets the
                         // out-of-line PC + single-step, or restores PC after the
                         // step) and we resume directly. If not, fall through.
+                        #[cfg(feature = "tracepoint")]
                         match kind {
                             ExceptionKind::Breakpoint
                                 if crate::uprobe::break_uprobe_handler(&mut uctx).is_some() =>

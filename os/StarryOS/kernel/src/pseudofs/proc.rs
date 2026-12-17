@@ -16,6 +16,7 @@ use core::{
 };
 
 use ax_fs_ng::vfs::FS_CONTEXT;
+#[cfg(any(feature = "kmod", feature = "perf"))]
 use ax_lazyinit::LazyInit;
 use ax_memory_addr::{MemoryAddr, VirtAddr};
 #[cfg(target_arch = "aarch64")]
@@ -27,6 +28,7 @@ use ax_runtime::hal::{
 use ax_task::{AxCpuMask, AxTaskRef, TaskState, WeakAxTaskRef, current};
 use axfs_ng_vfs::{DeviceId, Filesystem, NodePermission, NodeType, VfsError, VfsResult};
 use kernel_elf_parser::{AuxEntry, AuxType};
+#[cfg(any(feature = "kmod", feature = "perf"))]
 use ksym::KallsymsMapped;
 use starry_process::{Pid, Process};
 use zerocopy::IntoBytes;
@@ -49,8 +51,10 @@ use crate::{
 static IRQ_CNT: AtomicUsize = AtomicUsize::new(0);
 const PROCFS_INIT_PID: Pid = 1;
 
+#[cfg(any(feature = "kmod", feature = "perf"))]
 pub static KALLSYMS: LazyInit<KallsymsMapped<'static>> = LazyInit::new();
 
+#[cfg(any(feature = "kmod", feature = "perf"))]
 fn read_kallsyms() -> KallsymsMapped<'static> {
     unsafe extern "C" {
         fn _stext();
@@ -1632,6 +1636,7 @@ fn builder(fs: Arc<SimpleFs>) -> DirMaker {
         });
     }
 
+    #[cfg(feature = "dynamic_debug")]
     root.add("dynamic_debug", {
         let mut dynamic_debug = DirMapping::new();
 
@@ -1643,16 +1648,28 @@ fn builder(fs: Arc<SimpleFs>) -> DirMaker {
         SimpleDir::new_maker(fs.clone(), Arc::new(dynamic_debug))
     });
 
-    static ALL_SYMS: LazyInit<String> = LazyInit::new();
+    #[cfg(any(feature = "kmod", feature = "perf"))]
+    {
+        static ALL_SYMS: LazyInit<String> = LazyInit::new();
 
-    let ksym = read_kallsyms();
-    KALLSYMS.init_once(ksym);
+        let ksym = read_kallsyms();
+        KALLSYMS.init_once(ksym);
 
+        root.add("kallsyms", {
+            if !ALL_SYMS.is_inited() {
+                ALL_SYMS.init_once(KALLSYMS.dump_all_symbols());
+            }
+            let seq_obj = SeqObject::new(|| Ok(ALL_SYMS.as_str()));
+            SpecialFsFile::new_regular_with_perm(
+                fs.clone(),
+                seq_obj,
+                NodePermission::from_bits_truncate(0o444),
+            )
+        });
+    }
+    #[cfg(not(any(feature = "kmod", feature = "perf")))]
     root.add("kallsyms", {
-        if !ALL_SYMS.is_inited() {
-            ALL_SYMS.init_once(KALLSYMS.dump_all_symbols());
-        }
-        let seq_obj = SeqObject::new(|| Ok(ALL_SYMS.as_str()));
+        let seq_obj = SeqObject::new(|| Ok(""));
         SpecialFsFile::new_regular_with_perm(
             fs.clone(),
             seq_obj,

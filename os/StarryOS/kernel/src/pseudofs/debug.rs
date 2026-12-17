@@ -11,8 +11,14 @@ pub fn new_debugfs() -> axfs_ng_vfs::Filesystem {
 }
 
 fn debugfs_builder(fs: Arc<SimpleFs>) -> DirMaker {
+    #[allow(unused_mut)]
     let mut root = DirMapping::new();
-    let tracing = crate::tracepoint::init_tracing_dir(fs.clone());
-    root.add("tracing", tracing);
+    #[cfg(feature = "tracepoint")]
+    {
+        let tracing = crate::tracepoint::init_tracing_dir(fs.clone());
+        root.add("tracing", tracing);
+    }
+    #[cfg(not(feature = "tracepoint"))]
+    let _ = fs;
     SimpleDir::new_maker(fs, Arc::new(root))
 }

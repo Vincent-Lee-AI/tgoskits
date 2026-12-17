@@ -1,9 +1,19 @@
-use core::{any::Any, time::Duration};
+use alloc::sync::Arc;
+use core::{
+    any::Any,
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    time::Duration,
+};
 
 use ax_errno::AxError;
+use ax_kspin::SpinNoIrq;
 use ax_memory_addr::{PhysAddr, VirtAddr};
-use ax_runtime::hal::{mem::virt_to_phys, time::busy_wait};
+use ax_runtime::hal::{
+    mem::virt_to_phys,
+    time::{busy_wait, monotonic_time},
+};
 use ax_sync::Mutex;
+use ax_task::WaitQueue;
 use axfs_ng_vfs::{NodeFlags, VfsResult};
 use sg200x_bsp::{
     gpio::{Direction, GPIO, GPIO1_BASE},
@@ -31,6 +41,17 @@ const IOBLK_G1_USB_VBUS_DET_OFF: usize = 0x020;
 
 const VBUS_GPIO_PIN: u8 = 6;
 const VBUS_GPIO_ACTIVE_HIGH: bool = true;
+
+/// Minimum settle duration between VBUS 5V enable and UVC enumeration.
+/// Overlapped asynchronously in `start_preinit()` with pseudofs mount,
+/// `init.sh`, `akars` load, and TPU/servo bring-up.
+const EARLY_VBUS_SETTLE_US: u64 = 1_200_000;
+const VBUS_POLL_STEP_US: u64 = 20_000;
+
+static EARLY_POWER_DONE: AtomicBool = AtomicBool::new(false);
+static VBUS_ON_AT_US: AtomicU64 = AtomicU64::new(0);
+static PREINIT_STARTED: AtomicBool = AtomicBool::new(false);
+static GLOBAL_CAMERA: SpinNoIrq<Option<Arc<CviCamera>>> = SpinNoIrq::new(None);
 
 /// MMIO span of the TOP control block. The PHY ID-pad reset register lives at
 /// `TOP_BASE + 0x3000`, so a single 4K page is not enough — map four pages.
@@ -88,6 +109,73 @@ fn jpu_dma_to_phys(v: usize) -> usize {
 
 pub struct CviCamera {
     state: Mutex<UsbCameraState>,
+    preinit_done: AtomicBool,
+    preinit_wait: WaitQueue,
+}
+
+fn wait_vbus_settle() {
+    let start_us = VBUS_ON_AT_US.load(Ordering::Acquire);
+    if start_us == 0 {
+        ax_task::sleep(Duration::from_micros(EARLY_VBUS_SETTLE_US));
+        return;
+    }
+    let target_us = start_us.saturating_add(EARLY_VBUS_SETTLE_US);
+    while (monotonic_time().as_micros() as u64) < target_us {
+        let rem = target_us.saturating_sub(monotonic_time().as_micros() as u64);
+        ax_task::sleep(Duration::from_micros(rem.min(VBUS_POLL_STEP_US)));
+    }
+}
+
+/// Power on SG2002 USB clocks, host PHY, and 5V VBUS GPIO early during kernel
+/// init (~2.1 ms synchronous) so the camera MCU stabilizes while the rest of
+/// the kernel and userspace boot.
+pub fn power_on_early() {
+    if EARLY_POWER_DONE.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    unsafe {
+        enable_usb_clocks_cv181x();
+        cvitek_usb_top_host_bringup();
+    }
+    pinmux_usb_vbus_det_gpio_output_prep();
+    enable_usb_vbus_gpio();
+    VBUS_ON_AT_US.store(monotonic_time().as_micros() as u64, Ordering::Release);
+}
+
+/// Allocate and register the global `/dev/cvi-usb-camera0` device handle.
+pub fn create_device() -> Arc<CviCamera> {
+    let cam = Arc::new(CviCamera {
+        state: Mutex::new(UsbCameraState::default()),
+        preinit_done: AtomicBool::new(false),
+        preinit_wait: WaitQueue::new(),
+    });
+    *GLOBAL_CAMERA.lock() = Some(cam.clone());
+    cam
+}
+
+/// Spawn a background kernel thread to pre-initialize the USB camera session
+/// and hardware JPU decoder in parallel with userspace startup.
+pub fn start_preinit() {
+    if PREINIT_STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let Some(cam) = GLOBAL_CAMERA.lock().clone() else {
+        return;
+    };
+    ax_task::spawn_with_name(
+        move || {
+            struct PreinitGuard(Arc<CviCamera>);
+            impl Drop for PreinitGuard {
+                fn drop(&mut self) {
+                    self.0.preinit_done.store(true, Ordering::Release);
+                    self.0.preinit_wait.notify_all(true);
+                }
+            }
+            let _guard = PreinitGuard(cam.clone());
+            cam.preinit();
+        },
+        "cvi-cam-preinit".into(),
+    );
 }
 
 fn ep0_dma_virt_to_phys(p: *const u8) -> u32 {
@@ -162,13 +250,16 @@ impl UsbCameraState {
         if self.platform_inited {
             return Ok(());
         }
-        unsafe {
-            enable_usb_clocks_cv181x();
-            cvitek_usb_top_host_bringup();
+        if !EARLY_POWER_DONE.swap(true, Ordering::AcqRel) {
+            unsafe {
+                enable_usb_clocks_cv181x();
+                cvitek_usb_top_host_bringup();
+            }
+            pinmux_usb_vbus_det_gpio_output_prep();
+            enable_usb_vbus_gpio();
+            VBUS_ON_AT_US.store(monotonic_time().as_micros() as u64, Ordering::Release);
         }
-        pinmux_usb_vbus_det_gpio_output_prep();
-        enable_usb_vbus_gpio();
-        ax_task::sleep(Duration::from_micros(2_000_000));
+        wait_vbus_settle();
 
         usb::set_dwc2_base_virt(iomap_usize(DWC2_BASE, REG_MMIO_SIZE));
         usb::set_cv182x_phy_base_virt(iomap_usize(CV182X_USB2_PHY_BASE, REG_MMIO_SIZE));
@@ -315,7 +406,7 @@ impl UsbCameraState {
                 return Err(AxError::Io);
             }
         };
-        info!(
+        debug!(
             "cvi-camera: JPU decode OK {}x{} yuv={} bytes",
             result.width,
             result.height,
@@ -326,10 +417,24 @@ impl UsbCameraState {
 }
 
 impl CviCamera {
-    pub fn new() -> Self {
-        Self {
-            state: Mutex::new(UsbCameraState::default()),
+    fn preinit(&self) {
+        wait_vbus_settle();
+        let mut state = self.state.lock();
+        if let Err(err) = state.ensure_initialized() {
+            warn!("cvi-camera: async preinit failed (will retry on open): {err:?}");
+            return;
         }
+        if let Err(err) = state.ensure_jpu() {
+            warn!("cvi-camera: async JPU preinit failed (will retry on frame): {err:?}");
+        }
+    }
+
+    fn wait_preinit(&self) {
+        if self.preinit_done.load(Ordering::Acquire) {
+            return;
+        }
+        self.preinit_wait
+            .wait_until(|| self.preinit_done.load(Ordering::Acquire));
     }
 }
 
@@ -351,6 +456,7 @@ impl DeviceOps for CviCamera {
     }
 
     fn ioctl(&self, cmd: u32, arg: usize) -> VfsResult<usize> {
+        self.wait_preinit();
         match cmd {
             CVI_CAMERA_IOCTL_INIT => {
                 self.state.lock().ensure_initialized()?;

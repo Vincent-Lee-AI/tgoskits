@@ -37,7 +37,7 @@ pub mod tpu;
 pub mod tty;
 
 #[cfg(feature = "sg2002")]
-mod cvi_usb_camera;
+pub mod cvi_usb_camera;
 
 use alloc::{format, sync::Arc};
 use core::{
@@ -704,7 +704,7 @@ fn builder(fs: Arc<SimpleFs>) -> DirMaker {
                 fs.clone(),
                 NodeType::CharacterDevice,
                 DeviceId::new(10, 202),
-                Arc::new(cvi_usb_camera::CviCamera::new()),
+                cvi_usb_camera::create_device(),
             ),
         );
     }

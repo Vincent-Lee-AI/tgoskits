@@ -575,6 +575,7 @@ pub fn sys_mmap(
         }
         prot |= 4; // PROT_EXEC
         let path = file.path();
+        #[cfg(all(feature = "perf", target_arch = "aarch64"))]
         crate::perf::task::on_mmap_sideband(
             curr.as_thread(),
             start.as_usize(),

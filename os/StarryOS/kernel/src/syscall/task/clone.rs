@@ -85,6 +85,7 @@ bitflags! {
 // funnel through), so the event schema and the fast-path call stay together.
 // Registration into the global `.tracepoint` section is by link section, so
 // the definition's module location is immaterial to discovery.
+#[cfg(feature = "tracepoint")]
 ktracepoint::define_event_trace!(
     sched_process_fork,
     TP_kops(crate::tracepoint::KernelTraceAux),
@@ -438,6 +439,7 @@ impl CloneArgs {
 
         // Fire before any potential vfork-wait so observers see the fork edge
         // even when the parent blocks below.
+        #[cfg(feature = "tracepoint")]
         trace_sched_process_fork(curr.id().as_u64(), tid as u64);
 
         // perf side-band: tell any `attr.task` event watching the parent that it
@@ -460,6 +462,7 @@ impl CloneArgs {
     }
 }
 
+#[cfg(feature = "tracepoint")]
 ktracepoint::define_event_trace!(
     sys_clone,
     TP_kops(crate::tracepoint::KernelTraceAux),
@@ -497,6 +500,7 @@ pub fn sys_clone(
     let clone_flags = CloneFlags::from_bits_truncate((flags & !FLAG_MASK) as u64);
     let exit_signal = (flags & FLAG_MASK) as u64;
 
+    #[cfg(feature = "tracepoint")]
     trace_sys_clone(clone_flags.bits() as _, stack, parent_tid);
 
     if clone_flags.contains(CloneFlags::PIDFD | CloneFlags::PARENT_SETTID) {

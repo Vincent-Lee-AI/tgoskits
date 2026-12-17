@@ -1,6 +1,7 @@
 mod fs;
 mod io_mpx;
 mod ipc;
+#[cfg(feature = "kmod")]
 mod kmod;
 mod mm;
 mod net;
@@ -932,21 +933,62 @@ pub fn handle_syscall(uctx: &mut UserContext) {
         // dummy fds
         Sysno::userfaultfd | Sysno::memfd_secret => sys_dummy_fd(sysno),
 
-        Sysno::bpf => crate::ebpf::sys_bpf(uctx.arg0() as _, uctx.arg1(), uctx.arg2() as _),
-        Sysno::perf_event_open => crate::perf::sys_perf_event_open(
-            uctx.arg0(),
-            uctx.arg1() as _,
-            uctx.arg2() as _,
-            uctx.arg3() as _,
-            uctx.arg4() as _,
-        ),
+        Sysno::bpf => {
+            #[cfg(feature = "ebpf")]
+            {
+                crate::ebpf::sys_bpf(uctx.arg0() as _, uctx.arg1(), uctx.arg2() as _)
+            }
+            #[cfg(not(feature = "ebpf"))]
+            {
+                Err(AxError::Unsupported)
+            }
+        }
+        Sysno::perf_event_open => {
+            #[cfg(feature = "perf")]
+            {
+                crate::perf::sys_perf_event_open(
+                    uctx.arg0(),
+                    uctx.arg1() as _,
+                    uctx.arg2() as _,
+                    uctx.arg3() as _,
+                    uctx.arg4() as _,
+                )
+            }
+            #[cfg(not(feature = "perf"))]
+            {
+                Err(AxError::Unsupported)
+            }
+        }
         Sysno::init_module => {
-            kmod::sys_init_module(uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _)
+            #[cfg(feature = "kmod")]
+            {
+                kmod::sys_init_module(uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _)
+            }
+            #[cfg(not(feature = "kmod"))]
+            {
+                Err(AxError::Unsupported)
+            }
         }
         Sysno::finit_module => {
-            kmod::sys_finit_module(uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _)
+            #[cfg(feature = "kmod")]
+            {
+                kmod::sys_finit_module(uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _)
+            }
+            #[cfg(not(feature = "kmod"))]
+            {
+                Err(AxError::Unsupported)
+            }
         }
-        Sysno::delete_module => kmod::sys_delete_module(uctx.arg0() as _, uctx.arg1() as _),
+        Sysno::delete_module => {
+            #[cfg(feature = "kmod")]
+            {
+                kmod::sys_delete_module(uctx.arg0() as _, uctx.arg1() as _)
+            }
+            #[cfg(not(feature = "kmod"))]
+            {
+                Err(AxError::Unsupported)
+            }
+        }
 
         Sysno::fanotify_init => Err(AxError::Unsupported),
 

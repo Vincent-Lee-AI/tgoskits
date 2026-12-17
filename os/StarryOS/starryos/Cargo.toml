@@ -34,6 +34,8 @@ rknpu = ["ax-driver/rknpu", "starry-kernel/rknpu"]
 jpeg = ["ax-driver/jpeg", "starry-kernel/jpeg"]
 rk3588-pwm = ["starry-kernel/rk3588-pwm"]
 stack-protector = ["ax-std/stack-protector", "starry-kernel/stack-protector"]
+dev-log = ["starry-kernel/dev-log"]
+debug-subsystems = ["starry-kernel/default"]
 
 [[bin]]
 name = "starryos"
@@ -49,7 +51,7 @@ ax-driver.workspace = true
 ax-hal.workspace = true
 ax-runtime = { workspace = true, features = ["ext-ld", "irq"] }
 axplat-dyn.workspace = true
-starry-kernel = { workspace = true, features = ["dev-log", "ext4"] }
+starry-kernel = { path = "../kernel", default-features = false, features = ["ext4"] }
 
 [target.'cfg(any(windows, all(unix, not(target_env = "musl"))))'.dependencies]
 anyhow = "1.0"

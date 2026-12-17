@@ -479,7 +479,10 @@ impl SimpleDirOps for HwPmuDeviceDir {
             // The dynamic perf type `perf` puts in `perf_event_attr.type`; the
             // dispatcher routes it to the hardware-PMU backend.
             "type" => {
+                #[cfg(feature = "perf")]
                 let body = format!("{}\n", crate::perf::hw::ARMV8_PMUV3_PERF_TYPE);
+                #[cfg(not(feature = "perf"))]
+                let body = "0\n".to_owned();
                 Ok(SimpleFile::new_regular(fs, move || Ok(body.clone())).into())
             }
             // CPUs this PMU covers; reuse the shared online-CPU range ("0\n"
@@ -670,7 +673,10 @@ impl SimpleDirOps for PmuDeviceDir {
                 // microarchitectural event map. Format is the raw MIDR_EL1
                 // as hex (no 0x prefix) — perf's filename__read_str reads
                 // until EOF and compares bytewise.
+                #[cfg(feature = "perf")]
                 let midr = crate::perf::read_midr_el1();
+                #[cfg(not(feature = "perf"))]
+                let midr: u64 = 0;
                 Ok(alloc::format!("{midr:016x}\n"))
             })
             .into()),
@@ -808,7 +814,10 @@ impl SimpleDirOps for CpuIdRegsDir {
     fn lookup_child(&self, name: &str) -> VfsResult<NodeOpsMux> {
         match name {
             "midr_el1" => Ok(SimpleFile::new_regular(self.fs.clone(), || {
+                #[cfg(feature = "perf")]
                 let midr = crate::perf::read_midr_el1();
+                #[cfg(not(feature = "perf"))]
+                let midr: u64 = 0;
                 Ok(alloc::format!("{midr:016x}\n"))
             })
             .into()),

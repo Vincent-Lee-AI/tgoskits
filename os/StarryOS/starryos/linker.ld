@@ -30,7 +30,7 @@ SECTIONS {
 
     .kallsyms : ALIGN(4K) {
         __kallsyms_start = .;
-        . += 8M; /* reserve space for kallsyms, can be recycled */
+        . += 1M; /* reserve space for kallsyms (trimmed from 8M to cut uimg size & SHA-256 boot time) */
         __kallsyms_end = .;
     }
 }

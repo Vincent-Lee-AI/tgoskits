@@ -23,17 +23,23 @@ pub mod axtest_exports;
 
 mod cgroup;
 mod config;
+#[cfg(feature = "ebpf")]
 mod ebpf;
 mod file;
+#[cfg(feature = "kmod")]
 mod kmod;
+#[cfg(feature = "tracepoint")]
 pub mod kprobe;
 mod mm;
+#[cfg(feature = "perf")]
 mod perf;
 mod pseudofs;
 mod stop_machine;
 mod syscall;
 mod task;
 mod time;
+#[cfg(feature = "tracepoint")]
 mod tracepoint;
 mod trap;
+#[cfg(feature = "tracepoint")]
 mod uprobe;

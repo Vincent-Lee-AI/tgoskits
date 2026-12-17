@@ -15,19 +15,39 @@ use crate::{
     mm::{copy_from_kernel, load_user_app, new_user_aspace_empty},
     pseudofs::{self, dev::tty},
     task::{ProcessData, ProcessImage, Thread, add_task_to_table, new_user_task, spawn_alarm_task},
-    tracepoint::tracepoint_init,
 };
+#[cfg(feature = "tracepoint")]
+use crate::tracepoint::tracepoint_init;
 
 /// Initialize and run initproc.
 pub fn init(args: &[String], envs: &[String]) {
-    static_keys::global_init();
-    tracepoint_init().expect("Failed to initialize tracepoints");
+    // Power on SG2002 USB camera 5V VBUS immediately (~2.1 ms) so the camera's
+    // internal MCU powers up and stabilizes in parallel with pseudofs mount,
+    // init.sh, akars ELF load, and TPU/servo bring-up.
+    #[cfg(feature = "sg2002")]
+    pseudofs::dev::cvi_usb_camera::power_on_early();
 
+    #[cfg(feature = "tracepoint")]
+    {
+        static_keys::global_init();
+        tracepoint_init().expect("Failed to initialize tracepoints");
+    }
+
+    #[cfg(feature = "ebpf")]
     crate::ebpf::init_ebpf();
+    #[cfg(feature = "perf")]
     crate::perf::perf_event_init();
+    #[cfg(feature = "kmod")]
     crate::kmod::init_kmod();
 
     pseudofs::mount_all().expect("Failed to mount pseudofs");
+
+    // Start asynchronous USB camera + JPU pre-initialization on a background
+    // kernel thread so VBUS settle, DWC2 probe, UVC enumeration/warmup, and JPU
+    // init overlap completely with userspace boot and model loading.
+    #[cfg(feature = "sg2002")]
+    pseudofs::dev::cvi_usb_camera::start_preinit();
+
     spawn_alarm_task();
     pseudofs::usbfs::start_event_pump();
 

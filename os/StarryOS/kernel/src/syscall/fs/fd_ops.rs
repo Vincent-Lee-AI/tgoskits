@@ -1,4 +1,7 @@
+#[cfg(feature = "tracepoint")]
 use alloc::{format, string::ToString, sync::Arc};
+#[cfg(not(feature = "tracepoint"))]
+use alloc::{string::ToString, sync::Arc};
 use core::{
     ffi::{c_char, c_int},
     mem::size_of,
@@ -294,6 +297,7 @@ fn try_open_nsfd(path: &str, flags: u32) -> Option<AxResult<i32>> {
     Some(fd)
 }
 
+#[cfg(feature = "tracepoint")]
 ktracepoint::define_event_trace!(
     sys_enter_openat,
     TP_kops(crate::tracepoint::KernelTraceAux),
@@ -336,6 +340,7 @@ pub fn sys_openat(
     mode: __kernel_mode_t,
 ) -> AxResult<isize> {
     // call tp:trace_sys_enter_openat
+    #[cfg(feature = "tracepoint")]
     trace_sys_enter_openat(dirfd, path as _, flags as _, mode);
 
     let curr = current();

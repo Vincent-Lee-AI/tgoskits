@@ -187,6 +187,7 @@ pub struct Thread {
     /// the real fault terminated silently.
     pub fault_dump_signo: AtomicU8,
 
+    #[cfg(feature = "tracepoint")]
     pub kretprobe_stack: SpinNoIrq<alloc::vec::Vec<kprobe::retprobe::RetprobeInstance>>,
 
     /// Whether uid_map has been written for this thread's user namespace.
@@ -245,6 +246,7 @@ impl Thread {
 
             signalfd_waker: PollSet::new(),
             fault_dump_signo: AtomicU8::new(0),
+            #[cfg(feature = "tracepoint")]
             kretprobe_stack: SpinNoIrq::new(alloc::vec::Vec::new()),
 
             uid_map_written: AtomicBool::new(false),
@@ -653,8 +655,10 @@ pub struct ProcessData {
     aspace: SpinNoIrq<Arc<Mutex<AddrSpace>>>,
     /// The per-process uprobe manager. Each process has its own because user
     /// code can be modified independently.
+    #[cfg(feature = "tracepoint")]
     pub uprobe_manager: crate::kprobe::KprobeManager,
     /// Per-process uprobe point list, paired with [`Self::uprobe_manager`].
+    #[cfg(feature = "tracepoint")]
     pub uprobe_point_list: Mutex<crate::kprobe::KprobePointList>,
     /// The resource scope
     pub scope: RwLock<Scope>,
@@ -857,7 +861,9 @@ impl ProcessData {
             cmdline: RwLock::new(image.cmdline),
             auxv: RwLock::new(image.auxv),
             aspace: SpinNoIrq::new(aspace),
+            #[cfg(feature = "tracepoint")]
             uprobe_manager: crate::kprobe::KprobeManager::new(),
+            #[cfg(feature = "tracepoint")]
             uprobe_point_list: Mutex::new(crate::kprobe::KprobePointList::new()),
             scope: RwLock::new(Scope::new()),
             heap_top: AtomicUsize::new(crate::config::USER_HEAP_BASE),

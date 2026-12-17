@@ -82,7 +82,7 @@ pub fn sys_ioctl(fd: i32, cmd: u32, arg: usize) -> AxResult<isize> {
         })
 }
 
-#[ddebug::named]
+#[cfg_attr(feature = "dynamic_debug", ddebug::named)]
 pub fn sys_chdir(path: *const c_char) -> AxResult<isize> {
     let path = vm_load_path_string(path)?;
     debug_fn!("sys_chdir <= path: {path}");
@@ -124,6 +124,7 @@ pub fn sys_chroot(path: *const c_char) -> AxResult<isize> {
     Ok(0)
 }
 
+#[cfg(feature = "tracepoint")]
 ktracepoint::define_event_trace!(
     sys_mkdirat,
     TP_kops(crate::tracepoint::KernelTraceAux),
@@ -170,6 +171,7 @@ pub fn sys_mkdirat(dirfd: i32, path: *const c_char, mode: u32) -> AxResult<isize
     let gid = cred.fsgid;
 
     // call tp:trace_sys_mkdirat
+    #[cfg(feature = "tracepoint")]
     trace_sys_mkdirat(&path, mode.bits());
 
     let result = with_fs(dirfd, |fs| match fs.create_dir(&path, mode, uid, gid) {

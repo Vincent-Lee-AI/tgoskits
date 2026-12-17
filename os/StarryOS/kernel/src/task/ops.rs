@@ -504,6 +504,7 @@ pub fn exit_robust_list(thr: &Thread, head: *const RobustListHead) -> AxResult<(
 // emission site in `do_exit`, so the event schema and the fast-path call stay
 // together. Registration into the global `.tracepoint` section is by link
 // section, so the definition's module location is immaterial to discovery.
+#[cfg(feature = "tracepoint")]
 ktracepoint::define_event_trace!(
     sched_process_exit,
     TP_kops(crate::tracepoint::KernelTraceAux),
@@ -533,6 +534,7 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
 
     info!("{} exit with code: {}", curr.id_name(), exit_code);
 
+    #[cfg(feature = "tracepoint")]
     trace_sched_process_exit(curr.id().as_u64(), exit_code);
 
     if group_exit && let Some(tids) = thr.proc_data.proc.start_group_exit(exit_code) {

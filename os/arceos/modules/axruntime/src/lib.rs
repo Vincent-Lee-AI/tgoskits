@@ -185,26 +185,29 @@ pub fn rust_main(cpu_id: usize, arg: usize) -> ! {
     ax_alloc::init_percpu_slab(cpu_id);
     ax_hal::init_early(cpu_id, arg);
     let log_level = option_env!("AX_LOG").unwrap_or("info");
+    let verbose_boot = matches!(log_level, "info" | "debug" | "trace");
 
-    ax_println!("{}", LOGO);
-    ax_println!(
-        indoc::indoc! {"
-            arch = {}
-            platform = {}
-            target = {}
-            build_mode = {}
-            log_level = {}
-            backtrace = {}
-            smp = {}
-        "},
-        build_info::ARCH,
-        hal::platform_name(),
-        build_info::TARGET,
-        build_info::MODE,
-        log_level,
-        axbacktrace::is_enabled(),
-        ax_hal::cpu_num()
-    );
+    if verbose_boot {
+        ax_println!("{}", LOGO);
+        ax_println!(
+            indoc::indoc! {"
+                arch = {}
+                platform = {}
+                target = {}
+                build_mode = {}
+                log_level = {}
+                backtrace = {}
+                smp = {}
+            "},
+            build_info::ARCH,
+            hal::platform_name(),
+            build_info::TARGET,
+            build_info::MODE,
+            log_level,
+            axbacktrace::is_enabled(),
+            ax_hal::cpu_num()
+        );
+    }
 
     ax_log::init();
     ax_log::set_max_level(log_level); // no effect if set `log-level-*` features
@@ -297,10 +300,12 @@ pub fn rust_main(cpu_id: usize, arg: usize) -> ! {
     devices::probe_all_devices();
 
     #[cfg(feature = "rtc")]
-    ax_println!(
-        "Boot at {}\n",
-        chrono::DateTime::from_timestamp_nanos(ax_hal::time::wall_time_nanos() as _),
-    );
+    if verbose_boot {
+        ax_println!(
+            "Boot at {}\n",
+            chrono::DateTime::from_timestamp_nanos(ax_hal::time::wall_time_nanos() as _),
+        );
+    }
 
     fs::init(ax_hal::boot::bootargs());
 
