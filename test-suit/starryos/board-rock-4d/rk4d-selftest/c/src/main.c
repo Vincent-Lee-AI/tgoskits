@@ -36,7 +36,7 @@
  *   RK4D_UART_LOOPBK_OK / RK4D_UART_THROUGHPUT / RK4D_UART_IRQ_OK / RK4D_UART_OK
  *   RK4D_MEM_INFO_OK / RK4D_MEM_MAP_OK / RK4D_MEM_STRESS_OK /
  *   RK4D_MEM_PATTERN_OK / RK4D_MEM_DMA_OK / RK4D_MEM_SLICE_OK
- *   RK4D_SLICE_OK
+ *   RK4D_SLICE_LIST / RK4D_SLICE_OK
  *   RK4D_SLICE_FAIL <case> <detail>
  */
 
@@ -1784,23 +1784,75 @@ static void check_mem(void)
     printf("RK4D_MEM_SLICE_OK\n");
 }
 
+static const char *const slice_names[] = {
+    "device", "bridge", "clk", "cru", "timer", "gic", "pll", "pmu",
+    "sysreg", "mem", "uart",
+};
+#define SLICE_COUNT (sizeof(slice_names) / sizeof(slice_names[0]))
+
+static int slice_known(const char *name)
+{
+    size_t i;
+
+    for (i = 0; i < SLICE_COUNT; i++) {
+        if (strcmp(name, slice_names[i]) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void run_slice(const char *name, unsigned long long expect_hz)
+{
+    if (strcmp(name, "device") == 0) {
+        check_device();
+    } else if (strcmp(name, "bridge") == 0) {
+        check_bridge();
+    } else if (strcmp(name, "clk") == 0) {
+        check_clk(expect_hz);
+    } else if (strcmp(name, "cru") == 0) {
+        check_cru();
+    } else if (strcmp(name, "timer") == 0) {
+        check_timer();
+    } else if (strcmp(name, "gic") == 0) {
+        check_gic();
+    } else if (strcmp(name, "pll") == 0) {
+        check_pll();
+    } else if (strcmp(name, "pmu") == 0) {
+        check_pmu();
+    } else if (strcmp(name, "sysreg") == 0) {
+        check_sysreg();
+    } else if (strcmp(name, "mem") == 0) {
+        check_mem();
+    } else if (strcmp(name, "uart") == 0) {
+        check_uart_loopback_internal();
+        check_uart_loopback();
+    }
+}
+
 static void usage(const char *program)
 {
     fprintf(stderr,
             "usage: %s --all [--expect-hz <rate>]\n"
+            "       %s --slice <name> [--slice <name>] ... [--expect-hz <rate>]\n"
+            "       %s --list\n"
             "       %s --expect-absent\n"
             "  --all           run every vertical-slice case\n"
+            "  --slice         run only the named slice (repeatable)\n"
+            "  --list          print the slice names and exit\n"
             "  --expect-hz     expected uart2 baud clock (default %llu)\n"
             "  --expect-absent production-kernel negative: the test bridge\n"
             "                  node must not exist (no other case runs)\n",
-            program, program, DEFAULT_EXPECT_HZ);
+            program, program, program, program, DEFAULT_EXPECT_HZ);
 }
 
 int main(int argc, char **argv)
 {
     unsigned long long expect_hz = DEFAULT_EXPECT_HZ;
+    const char *selected[SLICE_COUNT];
     int run_all = 0;
     int expect_absent = 0;
+    int nslices = 0;
     int i;
 
     for (i = 1; i < argc; i++) {
@@ -1810,12 +1862,27 @@ int main(int argc, char **argv)
             expect_absent = 1;
         } else if (strcmp(argv[i], "--expect-hz") == 0 && i + 1 < argc) {
             expect_hz = strtoull(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--list") == 0) {
+            size_t j;
+
+            printf("RK4D_SLICE_LIST");
+            for (j = 0; j < SLICE_COUNT; j++) {
+                printf(" %s", slice_names[j]);
+            }
+            printf("\n");
+            return 0;
+        } else if (strcmp(argv[i], "--slice") == 0 && i + 1 < argc) {
+            if (!slice_known(argv[i + 1]) || nslices == SLICE_COUNT) {
+                usage(argv[0]);
+                return 2;
+            }
+            selected[nslices++] = argv[++i];
         } else {
             usage(argv[0]);
             return 2;
         }
     }
-    if (run_all == expect_absent) {
+    if (run_all + expect_absent + (nslices > 0) != 1) {
         usage(argv[0]);
         return 2;
     }
@@ -1829,18 +1896,24 @@ int main(int argc, char **argv)
         return 0;
     }
 
-    check_device();
-    check_bridge();
-    check_clk(expect_hz);
-    check_cru();
-    check_timer();
-    check_gic();
-    check_pll();
-    check_pmu();
-    check_sysreg();
-    check_mem();
-    check_uart_loopback_internal();
-    check_uart_loopback();
+    if (nslices > 0) {
+        for (i = 0; i < nslices; i++) {
+            run_slice(selected[i], expect_hz);
+        }
+    } else {
+        check_device();
+        check_bridge();
+        check_clk(expect_hz);
+        check_cru();
+        check_timer();
+        check_gic();
+        check_pll();
+        check_pmu();
+        check_sysreg();
+        check_mem();
+        check_uart_loopback_internal();
+        check_uart_loopback();
+    }
 
     if (failures != 0) {
         printf("RK4D_SLICE_FAILURES %d\n", failures);
