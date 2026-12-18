@@ -19,6 +19,11 @@ use crate::{RuntimeError, RuntimeResult};
 const RX_BUDGET: usize = 256;
 const TX_BUDGET: usize = 64;
 
+#[cfg(feature = "serial-diag")]
+fn diag_now_us() -> u64 {
+    ax_hal::time::monotonic_time().as_micros() as u64
+}
+
 pub(super) struct SerialWorker {
     shared: Arc<RuntimeShared>,
     irq_rx: SpscConsumer<RxSample>,
@@ -34,6 +39,8 @@ pub(super) struct SerialWorker {
     pending_rearm: SerialEventSet,
     immediate_events: SerialEventSet,
     latched_rx_errors: RxErrorFlags,
+    #[cfg(feature = "serial-diag")]
+    diag_tx_space_us: u64,
     #[cfg(feature = "fault-injection")]
     last_wait_timed_out: bool,
 }
@@ -60,6 +67,8 @@ impl SerialWorker {
             pending_rearm: SerialEventSet::empty(),
             immediate_events: SerialEventSet::empty(),
             latched_rx_errors: RxErrorFlags::empty(),
+            #[cfg(feature = "serial-diag")]
+            diag_tx_space_us: 0,
             #[cfg(feature = "fault-injection")]
             last_wait_timed_out: false,
         }
@@ -67,6 +76,8 @@ impl SerialWorker {
 
     pub(super) fn run(mut self) {
         loop {
+            #[cfg(feature = "serial-diag")]
+            self.shared.diag.record_loop();
             // IRQ/atomic producers only ring the worker doorbell. Wake the
             // subscription consumer from task context after releasing its gate.
             if self
@@ -91,6 +102,11 @@ impl SerialWorker {
                 events |= event.events;
                 self.pending_rearm |= event.rearm;
                 self.latched_rx_errors |= event.rx_errors;
+                #[cfg(feature = "serial-diag")]
+                if event.events.contains(SerialEventSet::TX_SPACE) {
+                    self.shared.diag.record_tx_space_event();
+                    self.diag_tx_space_us = diag_now_us();
+                }
             }
             if self
                 .shared
@@ -121,6 +137,8 @@ impl SerialWorker {
                 let outcome = self.service_rx(path);
                 rx_blocked = outcome.blocked;
                 if worker_budget_requires_yield(outcome.budget_exhausted) {
+                    #[cfg(feature = "serial-diag")]
+                    self.shared.diag.record_rx_budget_yield();
                     yield_after_worker_budget();
                     continue;
                 }
@@ -145,6 +163,8 @@ impl SerialWorker {
 
             let drain_waiting_for_hardware = self.progress_tx_drain();
             if worker_budget_requires_yield(budget_exhausted) {
+                #[cfg(feature = "serial-diag")]
+                self.shared.diag.record_tx_budget_yield();
                 yield_after_worker_budget();
                 continue;
             }
@@ -177,6 +197,8 @@ impl SerialWorker {
             if drain_waiting_for_hardware {
                 yield_after_worker_budget();
             } else if self.shared.polling {
+                #[cfg(feature = "serial-diag")]
+                self.shared.diag.record_wait();
                 crate::task::thread::current::sleep(Duration::from_millis(1));
             } else {
                 let diagnostic_fallback = cfg!(any(
@@ -188,7 +210,11 @@ impl SerialWorker {
                 )) && super::ACTIVE_CONSOLE
                     .load(core::sync::atomic::Ordering::Acquire)
                     == self.shared.index;
-                let timed_out = self.shared.bridge.wait(diagnostic_fallback);
+                let timed_out = {
+                    #[cfg(feature = "serial-diag")]
+                    self.shared.diag.record_wait();
+                    self.shared.bridge.wait(diagnostic_fallback)
+                };
                 #[cfg(feature = "fault-injection")]
                 {
                     self.last_wait_timed_out = timed_out;
@@ -445,6 +471,9 @@ impl SerialWorker {
             processed += 1;
         }
 
+        #[cfg(feature = "serial-diag")]
+        self.shared.diag.record_rx_service(processed);
+
         if published {
             self.shared.rx_progress.notify_all();
             self.shared.console_progress.notify_all();
@@ -500,6 +529,15 @@ impl SerialWorker {
             let written = shared
                 .with_port(|port| port.write_tx(&remaining[..limit]))
                 .unwrap_or(0);
+            #[cfg(feature = "serial-diag")]
+            {
+                self.shared.diag.record_tx_call(written);
+                if written != 0 && self.diag_tx_space_us != 0 {
+                    let gap = diag_now_us().saturating_sub(self.diag_tx_space_us);
+                    self.shared.diag.record_tx_gap(gap);
+                    self.diag_tx_space_us = 0;
+                }
+            }
             if written == 0 {
                 self.pending_rearm |= SerialEventSet::TX_SPACE;
                 blocked = true;
@@ -694,6 +732,11 @@ impl SerialWorker {
             .shared
             .with_port(|port| port.rearm(sources))
             .unwrap_or_default();
+        #[cfg(feature = "serial-diag")]
+        if ready.has_tx() {
+            self.shared.diag.record_tx_space_event();
+            self.diag_tx_space_us = diag_now_us();
+        }
         self.pending_rearm |= ready;
         self.immediate_events |= ready;
     }

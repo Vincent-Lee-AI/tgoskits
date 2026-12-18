@@ -31,7 +31,7 @@ qperf-metrics = ["ax-runtime/qperf-metrics"]
 # Exposes a debugfs-only synchronization hook used by the real userspace QEMU
 # regression for faultable user copies. Production builds must not enable it.
 uaccess-lock-regression = []
-rk3576-test = ["ax-driver/rk3576-test"]
+rk3576-test = ["ax-driver/rk3576-test", "ax-runtime/serial-diag"]
 rknpu = ["ax-driver/rknpu"]
 jpeg = ["ax-driver/jpeg"]
 rga = ["ax-driver/rga", "dep:rockchip-rga"]

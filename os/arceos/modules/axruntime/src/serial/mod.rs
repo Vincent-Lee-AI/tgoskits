@@ -5,6 +5,12 @@
 //! endpoint, maintenance task, and emergency endpoint touch UART registers.
 
 mod control;
+#[cfg(feature = "serial-diag")]
+mod diag;
+#[cfg(feature = "serial-diag")]
+pub use diag::SerialDiagSnapshot;
+#[cfg(feature = "serial-diag")]
+use diag::SerialDiag;
 mod ingress;
 mod log_mailbox;
 mod ordered_output;
@@ -243,6 +249,8 @@ struct RuntimeShared {
     control: ControlQueue,
     bridge: Arc<RuntimeIrqBridge>,
     stats: Arc<SerialStatsAtomic>,
+    #[cfg(feature = "serial-diag")]
+    diag: SerialDiag,
     rx_source: Arc<PollSet>,
     tx_source: Arc<PollSet>,
     rx_progress: WaitQueue,
@@ -411,6 +419,18 @@ impl SerialRuntimeHandle {
     /// internal loopback path report [`rdif_serial::ConfigError::Unsupported`];
     /// if the emergency path owns the registers the test reports
     /// [`rdif_serial::ConfigError::RegisterError`] without touching hardware.
+    /// Copies the diagnostic counters without touching the service path.
+    #[cfg(feature = "serial-diag")]
+    pub fn diag_snapshot(&self) -> diag::SerialDiagSnapshot {
+        self.shared.diag.snapshot()
+    }
+
+    /// Clears the diagnostic counters.
+    #[cfg(feature = "serial-diag")]
+    pub fn diag_reset(&self) {
+        self.shared.diag.reset();
+    }
+
     pub fn loopback_selftest(
         &self,
         pattern: &[u8],
@@ -626,6 +646,8 @@ impl SerialTxSender {
             .ingress
             .try_write(bytes, || self.shared.bridge.notify());
         if accepted == 0 {
+            #[cfg(feature = "serial-diag")]
+            self.shared.diag.record_tx_wouldblock();
             Err(RuntimeError::WouldBlock)
         } else {
             Ok(accepted)
@@ -1077,6 +1099,8 @@ fn build_runtime(
         control: ControlQueue::new(),
         bridge: bridge.clone(),
         stats: stats.clone(),
+        #[cfg(feature = "serial-diag")]
+        diag: SerialDiag::new(),
         rx_source: Arc::new(PollSet::new()),
         tx_source: Arc::new(PollSet::new()),
         rx_progress: WaitQueue::new(),

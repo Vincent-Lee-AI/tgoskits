@@ -141,6 +141,8 @@ fn run_rockchip_test_command(data: &[u8]) {
         command if command.starts_with("uart loopback-internal ") => {
             run_uart_loopback_internal(command)
         }
+        command if command.starts_with("uart diag-reset ") => run_uart_diag(command, true),
+        command if command.starts_with("uart diag ") => run_uart_diag(command, false),
         _ => String::from("ERR EINVAL unknown command\n"),
     };
     *ROCKCHIP_TEST_RESULT.lock() = response;
@@ -395,6 +397,62 @@ fn run_pmu_status(command: &str) -> alloc::string::String {
         ),
         Err(err) => alloc::format!("ERR {err}\n"),
     }
+}
+
+/// Diagnostic counter snapshot/reset for the whitelisted non-console port.
+/// `uart diag ttyS2` copies the worker counters; `uart diag-reset ttyS2`
+/// clears them. Read-only with respect to the service path.
+#[cfg(feature = "rk3576-test")]
+fn run_uart_diag(command: &str, reset: bool) -> alloc::string::String {
+    use alloc::format;
+
+    let prefix = if reset {
+        "uart diag-reset "
+    } else {
+        "uart diag "
+    };
+    let tty = command_argument(command, prefix);
+    if tty != "ttyS2" {
+        return alloc::string::String::from("ERR EPERM uart not whitelisted\n");
+    }
+    let Some(runtime) = ax_runtime::serial::runtimes()
+        .iter()
+        .find(|serial| ax_runtime::console::tty_number(serial) == Some(2))
+    else {
+        return alloc::string::String::from("ERR ENOENT ttyS2 runtime not found\n");
+    };
+    if reset {
+        runtime.diag_reset();
+        return format!("OK uart_diag_reset tty={tty}\n");
+    }
+    let s = runtime.diag_snapshot();
+    format!(
+        "OK uart_diag tty={tty} tx_calls={} tx_zero={} tx_bytes={} \
+         burst_lt8={} burst_lt16={} burst_eq16={} burst_lt32={} burst_lt64={} burst_ge64={} \
+         tx_space_ev={} gap_n={} gap_sum_us={} gap_max_us={} \
+         tx_yields={} rx_calls={} rx_samples={} rx_yields={} \
+         loops={} waits={} wouldblock={}\n",
+        s.tx_calls,
+        s.tx_zero_calls,
+        s.tx_bytes,
+        s.tx_burst_lt8,
+        s.tx_burst_lt16,
+        s.tx_burst_eq16,
+        s.tx_burst_lt32,
+        s.tx_burst_lt64,
+        s.tx_burst_ge64,
+        s.tx_space_events,
+        s.tx_gap_count,
+        s.tx_gap_us_sum,
+        s.tx_gap_us_max,
+        s.tx_budget_yields,
+        s.rx_calls,
+        s.rx_samples,
+        s.rx_budget_yields,
+        s.loop_iters,
+        s.wait_calls,
+        s.tx_wouldblock,
+    )
 }
 
 /// One-shot internal-loopback self-test on the whitelisted non-console port.
