@@ -138,6 +138,7 @@ fn run_rockchip_test_command(data: &[u8]) {
         command if command.starts_with("pll lock ") => run_pll_lock(command),
         "pmu list" => run_pmu_list(),
         command if command.starts_with("pmu status ") => run_pmu_status(command),
+        "mem map" => run_mem_map(),
         command if command.starts_with("uart loopback-internal ") => {
             run_uart_loopback_internal(command)
         }
@@ -453,6 +454,42 @@ fn run_uart_diag(command: &str, reset: bool) -> alloc::string::String {
         s.wait_calls,
         s.tx_wouldblock,
     )
+}
+
+/// Read-only physical memory map straight from the HAL region table; it
+/// never touches DRAM contents. One `R` line per region plus a summary.
+#[cfg(feature = "rk3576-test")]
+fn run_mem_map() -> alloc::string::String {
+    use alloc::format;
+    use alloc::string::String;
+    use ax_runtime::hal::mem::MemRegionFlags;
+    use core::fmt::Write;
+
+    let mut out = String::new();
+    let mut regions = 0usize;
+    let mut ram_bytes = 0usize;
+    let mut reserved_bytes = 0usize;
+    for region in ax_runtime::hal::mem::memory_regions() {
+        regions += 1;
+        let free = region.flags.contains(MemRegionFlags::FREE);
+        if free {
+            ram_bytes += region.size;
+        }
+        if region.flags.contains(MemRegionFlags::RESERVED)
+            && !region.flags.contains(MemRegionFlags::DEVICE)
+        {
+            reserved_bytes += region.size;
+        }
+        let _ = write!(
+            out,
+            "R paddr={:#x} size={:#x} free={} name={}\n",
+            region.paddr.as_usize(),
+            region.size,
+            u8::from(free),
+            region.name
+        );
+    }
+    format!("OK mem_map regions={regions} ram_bytes={ram_bytes} reserved_bytes={reserved_bytes}\n{out}")
 }
 
 /// One-shot internal-loopback self-test on the whitelisted non-console port.
