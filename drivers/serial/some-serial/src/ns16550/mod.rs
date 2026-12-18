@@ -48,6 +48,12 @@ pub trait Kind: Clone + Send + Sync + 'static {
     fn write_reg(&self, reg: u8, val: u8);
     fn get_base(&self) -> usize;
 
+    /// TX burst depth in bytes when the backend reports a FIFO larger than the
+    /// 16550A default. `None` keeps `UART_FIFO_SIZE`.
+    fn tx_fifo_depth(&self) -> Option<usize> {
+        None
+    }
+
     fn ack_busy_detect(&self) {}
 
     /// Programs the divisor after validating all fallible parameters.
@@ -758,9 +764,10 @@ impl<T: Kind> Ns16550<T> {
             let mut fcr = FifoControlFlags::ENABLE_FIFO;
             fcr.insert(FifoControlFlags::CLEAR_RECEIVER_FIFO);
             fcr.insert(FifoControlFlags::CLEAR_TRANSMITTER_FIFO);
-            // Match Linux's 16550A default. A half-full threshold leaves FIFO
-            // headroom for deferred service while avoiding one IRQ wakeup per
-            // character on high-baudrate DesignWare UARTs.
+            // On a 16550A this selects the 8-byte level; DesignWare parts
+            // reinterpret the bits as a FIFO-depth fraction (0x80 -> 3/4 of
+            // depth, e.g. 48 of 64 on RK3576). Either way the threshold leaves
+            // headroom for deferred service without risking overrun.
             fcr.insert(FifoControlFlags::TRIGGER_8_BYTES);
             self.write_flags(UART_FCR, fcr);
             self.refresh_tx_load_size();
@@ -800,7 +807,9 @@ impl<T: Kind> Ns16550<T> {
 
     fn refresh_tx_load_size(&mut self) {
         self.tx_load_size = if self.is_fifo_enabled() {
-            UART_FIFO_SIZE as usize
+            self.base
+                .tx_fifo_depth()
+                .unwrap_or(UART_FIFO_SIZE as usize)
         } else {
             1
         };
@@ -1348,7 +1357,7 @@ mod tests {
         assert_eq!(
             fcr & FifoControlFlags::TRIGGER_LEVEL_MASK,
             FifoControlFlags::TRIGGER_8_BYTES,
-            "deferred RX service must amortize IRQ wakeups at the Linux 16550A default trigger",
+            "deferred RX service must amortize IRQ wakeups at the half-full trigger",
         );
     }
 

@@ -90,6 +90,13 @@ impl Kind for DwApb {
         self.base
     }
 
+    fn tx_fifo_depth(&self) -> Option<usize> {
+        // DW APB CPR[23:16] holds the FIFO depth in units of 16 bytes
+        // (BSP 8250_dwlib.c: DW_UART_CPR_FIFO_SIZE). RK3576 reports 4 -> 64.
+        let units = (self.cpr() >> 16) & 0xff;
+        (units != 0).then(|| (units as usize) * 16)
+    }
+
     fn ack_busy_detect(&self) {
         let _ = self.read_u32(UART_USR_OFFSET);
     }
