@@ -17,7 +17,12 @@ use super::{
 use crate::{RuntimeError, RuntimeResult};
 
 const RX_BUDGET: usize = 256;
-const TX_BUDGET: usize = 64;
+/// Must exceed one full hardware TX FIFO burst (64 B on DesignWare parts with
+/// a CPR-reported depth), otherwise every successful burst ends the service
+/// loop via budget exhaustion and forces a scheduler yield before the worker
+/// can observe the FIFO-full stop. With headroom the loop exits on a zero-byte
+/// write (blocked) and waits for the next TX_SPACE event directly.
+const TX_BUDGET: usize = 256;
 
 #[cfg(feature = "serial-diag")]
 fn diag_now_us() -> u64 {
