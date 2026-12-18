@@ -20,10 +20,11 @@
  *   pmu           read-only status of all nineteen RK3576 power domains
  *   uart_throughput  1.5 Mbaud full-duplex loopback throughput, >= 90 % of
  *                    the theoretical 150000 B/s (8N1)
- *   mem           /proc/meminfo MemTotal above the 6 GiB board floor, then a
- *                 32 MiB anonymous mmap written with a formula pattern and
- *                 read back; the read-back sum must equal the formula sum
- *                 (bandwidth is printed for reference only, not judged)
+ *   mem           /proc/meminfo MemTotal above the 6 GiB board floor, the
+ *                 read-only bridge `mem map` coverage vs MemTotal, a 32 MiB
+ *                 anonymous mmap pattern write/read stress (bandwidth is
+ *                 printed for reference only, not judged), and an SDMMC
+ *                 file write + fsync + read-back DMA check
  *
  * Markers:
  *   RK4D_BRIDGE_ABSENT_OK
@@ -31,7 +32,8 @@
  *   RK4D_PLL_INFO_OK / RK4D_PLL_GET_OK / RK4D_PLL_LOCK_OK / RK4D_PLL_SLICE_OK
  *   RK4D_PMU_LIST_OK / RK4D_PMU_STATUS_OK / RK4D_PMU_REJECT_OK / RK4D_PMU_OK
  *   RK4D_UART_LOOPBK_OK / RK4D_UART_THROUGHPUT / RK4D_UART_OK
- *   RK4D_MEM_TOTAL_OK / RK4D_MEM_MAP_OK / RK4D_MEM_PATTERN_OK / RK4D_MEM_SLICE_OK
+ *   RK4D_MEM_INFO_OK / RK4D_MEM_MAP_OK / RK4D_MEM_STRESS_OK /
+ *   RK4D_MEM_PATTERN_OK / RK4D_MEM_DMA_OK / RK4D_MEM_SLICE_OK
  *   RK4D_SLICE_OK
  *   RK4D_SLICE_FAIL <case> <detail>
  */
@@ -84,6 +86,15 @@
  * almost entirely on DDR rather than cache. */
 #define MEM_MAP_BYTES (32UL * 1024 * 1024)
 #define MEM_PATTERN_SEED 0x9E3779B97F4A7C15ULL
+/* The bridge `mem map` answer lists every physical region; the RK3576 FDT
+ * yields a few dozen MMIO/reserved/RAM lines, so it needs a bigger buffer
+ * than BRIDGE_BUFFER. */
+#define MEMMAP_BUFFER 8192
+/* SDMMC DMA check: one mebibyte written to the ext4 root on the SD card,
+ * fsynced, then read back and compared byte for byte. */
+#define DMA_FILE "/root/rk4d-mem-dma.bin"
+#define DMA_BYTES (1024 * 1024)
+#define DMA_CHUNK 8192
 
 static int failures;
 
@@ -1527,6 +1538,13 @@ static unsigned long long rotl64(unsigned long long value, unsigned shift)
     return (value << shift) | (value >> (64 - shift));
 }
 
+static size_t dma_chunk_size(size_t offset)
+{
+    size_t n = DMA_BYTES - offset;
+
+    return n > DMA_CHUNK ? DMA_CHUNK : n;
+}
+
 static unsigned long long mem_pattern(size_t index)
 {
     return MEM_PATTERN_SEED * ((unsigned long long)index + 1ULL) ^
@@ -1573,16 +1591,45 @@ static void check_mem(void)
         return;
     }
     if (total_kb < MEM_MIN_TOTAL_KB) {
-        fail("mem_total", "MemTotal=%llu kB below floor %llu kB",
+        fail("mem_info", "MemTotal=%llu kB below floor %llu kB",
              total_kb, MEM_MIN_TOTAL_KB);
         return;
     }
-    printf("RK4D_MEM_TOTAL_OK kb=%llu min=%llu\n", total_kb, MEM_MIN_TOTAL_KB);
+    printf("RK4D_MEM_INFO_OK kb=%llu min=%llu\n", total_kb, MEM_MIN_TOTAL_KB);
+
+    /* RK4D-MEM-01: the read-only bridge map must cover MemTotal. MemTotal is
+     * what the allocator kept after the kernel image and static reservations,
+     * so it sits just under the free-RAM sum; a bank missing from the map or
+     * a stale table breaks the bounds. */
+    {
+        static char mapbuf[MEMMAP_BUFFER];
+        unsigned long long ram_bytes = 0;
+        unsigned long long regions = 0;
+        unsigned long long ram_kb;
+
+        if (bridge_command("mem map", mapbuf, sizeof(mapbuf)) < 0) {
+            fail("mem_map", "bridge mem map: %s", strerror(errno));
+        } else if (strncmp(mapbuf, "OK mem_map ", 11) != 0) {
+            fail("mem_map", "bridge mem map: %s", mapbuf);
+        } else if (bridge_field_ull(mapbuf, "ram_bytes=", &ram_bytes) != 0 ||
+                   bridge_field_ull(mapbuf, "regions=", &regions) != 0) {
+            fail("mem_map", "cannot parse mem map header");
+        } else {
+            ram_kb = ram_bytes / 1024;
+            if (ram_kb < total_kb || ram_kb - total_kb > ram_kb / 16) {
+                fail("mem_map", "ram_kb=%llu vs MemTotal=%llu kb",
+                     ram_kb, total_kb);
+            } else {
+                printf("RK4D_MEM_MAP_OK regions=%llu ram_kb=%llu "
+                       "memtotal_kb=%llu\n", regions, ram_kb, total_kb);
+            }
+        }
+    }
 
     page = mmap(NULL, MEM_MAP_BYTES, PROT_READ | PROT_WRITE,
                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (page == MAP_FAILED) {
-        fail("mem_map", "mmap %lu bytes: %s", MEM_MAP_BYTES, strerror(errno));
+        fail("mem_stress", "mmap %lu bytes: %s", MEM_MAP_BYTES, strerror(errno));
         return;
     }
 
@@ -1609,10 +1656,87 @@ static void check_mem(void)
              expected, observed);
         return;
     }
-    printf("RK4D_MEM_MAP_OK bytes=%lu\n", MEM_MAP_BYTES);
+    printf("RK4D_MEM_STRESS_OK bytes=%lu\n", MEM_MAP_BYTES);
     printf("RK4D_MEM_PATTERN_OK words=%zu checksum=0x%llx "
            "elapsed_us=%llu mbps=%llu\n",
            words, observed, elapsed_us, mbps);
+
+    /* RK4D-MEM-04: SDMMC DMA read-back. The file lands on the ext4 root on
+     * the SD card, so the write goes through the dwmmc DMA path; fsync must
+     * complete it, and the re-read must return the exact pattern. */
+    {
+        static unsigned char chunk[DMA_CHUNK];
+        size_t offset;
+        int fd;
+        int bad = 0;
+
+        fd = open(DMA_FILE, O_RDWR | O_CREAT | O_TRUNC, 0600);
+        if (fd < 0) {
+            fail("mem_dma", "open %s: %s", DMA_FILE, strerror(errno));
+        } else {
+            for (offset = 0; offset < DMA_BYTES; offset += dma_chunk_size(offset)) {
+                size_t n = dma_chunk_size(offset);
+                size_t j;
+                ssize_t w;
+
+                for (j = 0; j < n; j++) {
+                    chunk[j] = (unsigned char)((offset + j) * 163 + 71);
+                }
+                w = write(fd, chunk, n);
+                if (w != (ssize_t)n) {
+                    bad = 1;
+                    break;
+                }
+            }
+            if (bad == 0 && fsync(fd) != 0) {
+                bad = 2;
+            }
+            close(fd);
+            if (bad == 1) {
+                fail("mem_dma", "write %s at offset %zu: %s",
+                     DMA_FILE, offset, strerror(errno));
+            } else if (bad == 2) {
+                fail("mem_dma", "fsync %s: %s", DMA_FILE, strerror(errno));
+            } else {
+                bad = 0;
+                fd = open(DMA_FILE, O_RDONLY);
+                if (fd < 0) {
+                    fail("mem_dma", "reopen %s: %s", DMA_FILE, strerror(errno));
+                } else {
+                    for (offset = 0; offset < DMA_BYTES; offset += dma_chunk_size(offset)) {
+                        size_t n = dma_chunk_size(offset);
+                        size_t j;
+                        ssize_t r;
+
+                        r = read(fd, chunk, n);
+                        if (r != (ssize_t)n) {
+                            bad = 1;
+                            break;
+                        }
+                        for (j = 0; j < n; j++) {
+                            if (chunk[j] !=
+                                (unsigned char)((offset + j) * 163 + 71)) {
+                                bad = 2;
+                                break;
+                            }
+                        }
+                        if (bad != 0) {
+                            break;
+                        }
+                    }
+                    close(fd);
+                    if (bad == 1) {
+                        fail("mem_dma", "short read at offset %zu", offset);
+                    } else if (bad == 2) {
+                        fail("mem_dma", "pattern mismatch at offset %zu", offset);
+                    } else {
+                        printf("RK4D_MEM_DMA_OK bytes=%d fsync=1\n", DMA_BYTES);
+                    }
+                }
+                unlink(DMA_FILE);
+            }
+        }
+    }
     printf("RK4D_MEM_SLICE_OK\n");
 }
 
