@@ -1344,6 +1344,7 @@ static void run_uart_throughput(int fd)
     unsigned long long tx_bps;
     unsigned long long rx_bps;
     size_t i;
+    unsigned long wr_calls = 0, wr_again = 0, rd_calls = 0, rd_again = 0, poll_calls = 0;
 
 #ifdef B1500000
     if (apply_raw_speed(fd, B1500000) != 0) {
@@ -1378,9 +1379,12 @@ static void run_uart_throughput(int fd)
                 chunk = sizeof(received);
             }
             count = write(fd, payload + tx, chunk);
+            wr_calls++;
             if (count > 0) {
                 tx += (size_t)count;
-            } else if (count < 0 && errno != EAGAIN && errno != EINTR) {
+            } else if (count < 0 && errno == EAGAIN) {
+                wr_again++;
+            } else if (count < 0 && errno != EINTR) {
                 fail("uart_throughput", "write: %s", strerror(errno));
                 return;
             }
@@ -1391,6 +1395,7 @@ static void run_uart_throughput(int fd)
             chunk = sizeof(received);
         }
         count = read(fd, received, chunk);
+        rd_calls++;
         if (count > 0) {
             for (i = 0; i < (size_t)count; i++) {
                 if (received[i] != payload[rx + i]) {
@@ -1399,13 +1404,16 @@ static void run_uart_throughput(int fd)
                 }
             }
             rx += (size_t)count;
-        } else if (count < 0 && errno != EAGAIN && errno != EINTR) {
+        } else if (count < 0 && errno == EAGAIN) {
+            rd_again++;
+        } else if (count < 0 && errno != EINTR) {
             fail("uart_throughput", "read: %s", strerror(errno));
             return;
         } else {
             poll_fd.fd = fd;
             poll_fd.events = POLLIN;
             poll_fd.revents = 0;
+            poll_calls++;
             if (poll(&poll_fd, 1, 20) < 0 && errno != EINTR) {
                 break;
             }
@@ -1424,6 +1432,9 @@ static void run_uart_throughput(int fd)
     printf("RK4D_UART_THROUGHPUT baud=1500000 bytes=%d elapsed_us=%llu "
            "tx_kBps=%llu rx_kBps=%llu samples=1\n",
            THROUGHPUT_TOTAL, elapsed_us, tx_bps / 1000, rx_bps / 1000);
+    printf("RK4D_UART_TP_STATS wr_calls=%lu wr_again=%lu rd_calls=%lu "
+           "rd_again=%lu poll_calls=%lu\n",
+           wr_calls, wr_again, rd_calls, rd_again, poll_calls);
 
     if (tx_bps < THROUGHPUT_MIN_BPS || rx_bps < THROUGHPUT_MIN_BPS) {
         fail("uart_throughput",
