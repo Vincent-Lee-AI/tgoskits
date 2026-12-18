@@ -18,8 +18,10 @@
  *   gic           GICv2 info, Timer SPI 45 count, read-only affinity, SGI 15 IPI
  *   pll           read-only PLL rate/mode/lock decode for all seven RK3576 PLLs
  *   pmu           read-only status of all nineteen RK3576 power domains
- *   uart_throughput  1.5 Mbaud full-duplex loopback throughput, >= 90 % of
+ *   uart_throughput  1.5 Mbaud full-duplex loopback throughput, >= 80 % of
  *                    the theoretical 150000 B/s (8N1)
+ *   uart_irq      ttyS2 top-half IRQ count delta around the throughput run:
+ *                 > 0 and no storm (at least 8 payload bytes per IRQ)
  *   mem           /proc/meminfo MemTotal above the 6 GiB board floor, the
  *                 read-only bridge `mem map` coverage vs MemTotal, a 32 MiB
  *                 anonymous mmap pattern write/read stress (bandwidth is
@@ -31,7 +33,7 @@
  *   RK4D_GIC_OK / RK4D_GIC_IPI_OK / RK4D_GIC_SLICE_OK
  *   RK4D_PLL_INFO_OK / RK4D_PLL_GET_OK / RK4D_PLL_LOCK_OK / RK4D_PLL_SLICE_OK
  *   RK4D_PMU_LIST_OK / RK4D_PMU_STATUS_OK / RK4D_PMU_REJECT_OK / RK4D_PMU_OK
- *   RK4D_UART_LOOPBK_OK / RK4D_UART_THROUGHPUT / RK4D_UART_OK
+ *   RK4D_UART_LOOPBK_OK / RK4D_UART_THROUGHPUT / RK4D_UART_IRQ_OK / RK4D_UART_OK
  *   RK4D_MEM_INFO_OK / RK4D_MEM_MAP_OK / RK4D_MEM_STRESS_OK /
  *   RK4D_MEM_PATTERN_OK / RK4D_MEM_DMA_OK / RK4D_MEM_SLICE_OK
  *   RK4D_SLICE_OK
@@ -95,6 +97,10 @@
 #define DMA_FILE "/root/rk4d-mem-dma.bin"
 #define DMA_BYTES (1024 * 1024)
 #define DMA_CHUNK 8192
+/* The throughput run moves ~2.4k top-half IRQs for 64 KiB in each direction
+ * (64-byte TX bursts, 48-byte RX trigger). A storm (per-byte RX IRQs or a
+ * lost rearm) pushes the delta past one IRQ per 8 payload bytes. */
+#define UART_IRQ_MAX_PER_BYTE 8
 
 static int failures;
 
@@ -1348,6 +1354,25 @@ static unsigned long long monotonic_us(void)
            (unsigned long long)ts.tv_nsec / 1000ULL;
 }
 
+/* Cumulative ttyS2 top-half IRQ counters via the bridge (no GICD access). */
+static int bridge_uart_irq_counts(unsigned long long *handled,
+                                  unsigned long long *spurious)
+{
+    char buffer[BRIDGE_BUFFER];
+
+    if (bridge_command("uart irq-count ttyS2", buffer, sizeof(buffer)) < 0) {
+        return -1;
+    }
+    if (strncmp(buffer, "OK uart_irq_count ", 18) != 0) {
+        return -1;
+    }
+    if (bridge_field_ull(buffer, "handled=", handled) != 0 ||
+        bridge_field_ull(buffer, "spurious=", spurious) != 0) {
+        return -1;
+    }
+    return 0;
+}
+
 /* Full-duplex loopback throughput at 1.5 Mbaud: write and read the same
  * ttyS2 simultaneously (TX-RX shorted on the header), so the link carries
  * THROUGHPUT_TOTAL bytes in each direction at the same time. */
@@ -1361,6 +1386,8 @@ static void run_uart_throughput(int fd)
     unsigned long long elapsed_us;
     unsigned long long tx_bps;
     unsigned long long rx_bps;
+    unsigned long long irq0 = 0, irq1 = 0, sp0 = 0, sp1 = 0;
+    int irq_base_ok;
     size_t i;
     unsigned long wr_calls = 0, wr_again = 0, rd_calls = 0, rd_again = 0, poll_calls = 0;
 
@@ -1378,6 +1405,7 @@ static void run_uart_throughput(int fd)
         payload[i] = (unsigned char)(i * 31 + 7);
     }
 
+    irq_base_ok = (bridge_uart_irq_counts(&irq0, &sp0) == 0);
     tcflush(fd, TCIOFLUSH);
     start_us = monotonic_us();
 
@@ -1467,6 +1495,22 @@ static void run_uart_throughput(int fd)
         return;
     }
     printf("RK4D_UART_OK\n");
+
+    /* P1-6: the payload must have been carried by real ttyS2 interrupts.
+     * Zero means the polled path did all the work (or the bridge is gone);
+     * a storm means rearm/trigger handling is broken. */
+    if (!irq_base_ok || bridge_uart_irq_counts(&irq1, &sp1) != 0 ||
+        irq1 < irq0) {
+        fail("uart_irq", "bridge uart irq-count unavailable");
+    } else if (irq1 == irq0) {
+        fail("uart_irq", "no IRQ counted for %d bytes", THROUGHPUT_TOTAL);
+    } else if (irq1 - irq0 > THROUGHPUT_TOTAL / UART_IRQ_MAX_PER_BYTE) {
+        fail("uart_irq", "storm: delta=%llu for %d bytes",
+             irq1 - irq0, THROUGHPUT_TOTAL);
+    } else {
+        printf("RK4D_UART_IRQ_OK delta=%llu bytes=%d spurious=%llu\n",
+               irq1 - irq0, THROUGHPUT_TOTAL, sp1 - sp0);
+    }
 }
 
 static void check_uart_loopback_internal(void)
