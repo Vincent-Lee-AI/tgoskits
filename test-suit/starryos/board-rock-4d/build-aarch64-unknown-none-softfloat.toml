@@ -12,4 +12,7 @@ features = [
   "rk3576-test",
 ]
 log = "Info"
-max_cpu_num = 1
+# Match the production preset: the board ships 8 A55/M4 cores and the phase
+# design (decision 12.1-7) requires the test build to run SMP8 as well, so
+# GIC IPI coverage is not skipped.
+max_cpu_num = 8
