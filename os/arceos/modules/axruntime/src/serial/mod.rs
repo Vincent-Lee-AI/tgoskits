@@ -431,6 +431,12 @@ impl SerialRuntimeHandle {
         self.shared.diag.reset();
     }
 
+    /// Cumulative top-half IRQ counters for this port: (handled, spurious, fault).
+    #[cfg(feature = "serial-diag")]
+    pub fn irq_counts(&self) -> (u64, u64, u64) {
+        self.shared.stats.irq_counts()
+    }
+
     pub fn loopback_selftest(
         &self,
         pattern: &[u8],

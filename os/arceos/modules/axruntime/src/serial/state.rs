@@ -110,6 +110,16 @@ impl SerialStatsAtomic {
         self.spurious_irq.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Cumulative top-half IRQ counters: (handled, spurious, fault).
+    #[cfg(feature = "serial-diag")]
+    pub(super) fn irq_counts(&self) -> (u64, u64, u64) {
+        (
+            self.handled_irq.load(Ordering::Relaxed),
+            self.spurious_irq.load(Ordering::Relaxed),
+            self.fault_irq.load(Ordering::Relaxed),
+        )
+    }
+
     pub(super) fn add_rx_bytes(&self, count: usize) {
         self.rx_bytes.fetch_add(count as u64, Ordering::Relaxed);
     }

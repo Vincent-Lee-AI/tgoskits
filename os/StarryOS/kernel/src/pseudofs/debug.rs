@@ -144,6 +144,7 @@ fn run_rockchip_test_command(data: &[u8]) {
         }
         command if command.starts_with("uart diag-reset ") => run_uart_diag(command, true),
         command if command.starts_with("uart diag ") => run_uart_diag(command, false),
+        command if command.starts_with("uart irq-count ") => run_uart_irq_count(command),
         _ => String::from("ERR EINVAL unknown command\n"),
     };
     *ROCKCHIP_TEST_RESULT.lock() = response;
@@ -454,6 +455,25 @@ fn run_uart_diag(command: &str, reset: bool) -> alloc::string::String {
         s.wait_calls,
         s.tx_wouldblock,
     )
+}
+
+/// Cumulative top-half IRQ counters of one whitelisted UART runtime.
+#[cfg(feature = "rk3576-test")]
+fn run_uart_irq_count(command: &str) -> alloc::string::String {
+    use alloc::format;
+
+    let tty = command_argument(command, "uart irq-count ");
+    if tty != "ttyS2" {
+        return alloc::string::String::from("ERR EPERM uart not whitelisted\n");
+    }
+    let Some(runtime) = ax_runtime::serial::runtimes()
+        .iter()
+        .find(|serial| ax_runtime::console::tty_number(serial) == Some(2))
+    else {
+        return alloc::string::String::from("ERR ENOENT ttyS2 runtime not found\n");
+    };
+    let (handled, spurious, fault) = runtime.irq_counts();
+    format!("OK uart_irq_count tty={tty} handled={handled} spurious={spurious} fault={fault}\n")
 }
 
 /// Read-only physical memory map straight from the HAL region table; it
