@@ -35,6 +35,7 @@ perf = ["tracepoint"]
 tracepoint = ["ax-task/tracepoint-hooks", "dep:kprobe", "dep:ktracepoint", "dep:static-keys"]
 sg2002 = [
     "ax-runtime/irq",
+    "ax-runtime/thead-cmo",
     "ax-driver/usb",
     "dep:ax-dma",
     "dep:axklib",
